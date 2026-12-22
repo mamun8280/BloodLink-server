@@ -1,14 +1,17 @@
 
 import express from "express";
 import cors from "cors";
+import chatbotRoutes from "./modules/chatbot/chatbot.routes.js";
 
 const app = express();
 
 // CORS Configuration
 app.use(
   cors({
-    origin: process.env.CLIENT_URL,
+    origin: ["http://localhost:3000"],
     credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
 
@@ -24,6 +27,9 @@ app.get("/", (req, res) => {
     status: "Server is running",
   });
 });
+
+// Chatbot API
+app.use("/api/chatbot", chatbotRoutes);
 
 // 404 Handler
 app.use((req, res) => {
