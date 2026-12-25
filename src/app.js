@@ -220,7 +220,6 @@ app.get(
         "canceled",
       ];
 
-      // Validate status filter
       if (status && !allowedStatuses.includes(status)) {
         return res.status(400).json({
           success: false,
@@ -228,14 +227,12 @@ app.get(
         });
       }
 
-      // Validate pagination
       const currentPage = Math.max(1, Number.parseInt(page, 10) || 1);
       const pageLimit = Math.min(
         100,
         Math.max(1, Number.parseInt(limit, 10) || 10)
       );
 
-      // Only the authenticated donor's requests
       const query = {
         requesterId: req.user.id,
       };
@@ -272,6 +269,57 @@ app.get(
       return res.status(500).json({
         success: false,
         message: "Failed to retrieve your donation requests",
+      });
+    }
+  }
+);
+
+// ==========================================
+// API 2: GET SINGLE DONATION REQUEST DETAILS
+// GET /api/donation-requests/:id
+// ==========================================
+app.get(
+  "/api/donation-requests/:id",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      // Validate MongoDB ObjectId
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request ID",
+        });
+      }
+
+      const db = getDB();
+
+      // Find only the authenticated donor's request
+      const request = await db.collection("donationRequests").findOne({
+        _id: new ObjectId(id),
+        requesterId: req.user.id,
+      });
+
+      if (!request) {
+        return res.status(404).json({
+          success: false,
+          message: "Donation request not found",
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Donation request details retrieved successfully",
+        data: request,
+      });
+    } catch (error) {
+      console.error("Get Donation Request Details Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve donation request details",
       });
     }
   }
