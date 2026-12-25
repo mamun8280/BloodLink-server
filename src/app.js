@@ -210,7 +210,6 @@ app.get(
   async (req, res) => {
     try {
       const db = getDB();
-
       const { status, page = 1, limit = 10 } = req.query;
 
       const allowedStatuses = [
@@ -242,7 +241,6 @@ app.get(
       }
 
       const collection = db.collection("donationRequests");
-
       const total = await collection.countDocuments(query);
 
       const requests = await collection
@@ -286,7 +284,6 @@ app.get(
     try {
       const { id } = req.params;
 
-      // Validate MongoDB ObjectId
       if (!ObjectId.isValid(id)) {
         return res.status(400).json({
           success: false,
@@ -296,7 +293,6 @@ app.get(
 
       const db = getDB();
 
-      // Find only the authenticated donor's request
       const request = await db.collection("donationRequests").findOne({
         _id: new ObjectId(id),
         requesterId: req.user.id,
@@ -320,6 +316,159 @@ app.get(
       return res.status(500).json({
         success: false,
         message: "Failed to retrieve donation request details",
+      });
+    }
+  }
+);
+
+// ==========================================
+// API 3: UPDATE DONATION REQUEST
+// PATCH /api/donation-requests/:id
+// ==========================================
+app.patch(
+  "/api/donation-requests/:id",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request ID",
+        });
+      }
+
+      const allowedFields = [
+        "recipientName",
+        "recipientDistrict",
+        "recipientUpazila",
+        "hospitalName",
+        "fullAddress",
+        "bloodGroup",
+        "donationDate",
+        "donationTime",
+        "requestMessage",
+      ];
+
+      const updateData = {};
+
+      for (const field of allowedFields) {
+        if (Object.prototype.hasOwnProperty.call(req.body, field)) {
+          if (typeof req.body[field] !== "string") {
+            return res.status(400).json({
+              success: false,
+              message: `${field} must be a string`,
+            });
+          }
+
+          updateData[field] = req.body[field].trim();
+        }
+      }
+
+      if (Object.keys(updateData).length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "No valid update information provided",
+        });
+      }
+
+      // Required field validation
+      const requiredFields = [
+        "recipientName",
+        "recipientDistrict",
+        "recipientUpazila",
+        "hospitalName",
+        "fullAddress",
+        "bloodGroup",
+        "donationDate",
+        "donationTime",
+      ];
+
+      for (const field of requiredFields) {
+        if (field in updateData && !updateData[field]) {
+          return res.status(400).json({
+            success: false,
+            message: `${field} cannot be empty`,
+          });
+        }
+      }
+
+      const allowedBloodGroups = [
+        "A+",
+        "A-",
+        "B+",
+        "B-",
+        "AB+",
+        "AB-",
+        "O+",
+        "O-",
+      ];
+
+      if (
+        "bloodGroup" in updateData &&
+        !allowedBloodGroups.includes(updateData.bloodGroup)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid blood group",
+        });
+      }
+
+      const db = getDB();
+      const collection = db.collection("donationRequests");
+
+      // Only own pending request can be edited
+      const result = await collection.updateOne(
+        {
+          _id: new ObjectId(id),
+          requesterId: req.user.id,
+          status: "pending",
+        },
+        {
+          $set: {
+            ...updateData,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        const existingRequest = await collection.findOne({
+          _id: new ObjectId(id),
+          requesterId: req.user.id,
+        });
+
+        if (!existingRequest) {
+          return res.status(404).json({
+            success: false,
+            message: "Donation request not found",
+          });
+        }
+
+        return res.status(403).json({
+          success: false,
+          message: "Only pending donation requests can be edited",
+        });
+      }
+
+      const updatedRequest = await collection.findOne({
+        _id: new ObjectId(id),
+        requesterId: req.user.id,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Donation request updated successfully",
+        data: updatedRequest,
+      });
+    } catch (error) {
+      console.error("Update Donation Request Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update donation request",
       });
     }
   }
