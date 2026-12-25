@@ -374,7 +374,6 @@ app.patch(
         });
       }
 
-      // Required field validation
       const requiredFields = [
         "recipientName",
         "recipientDistrict",
@@ -419,7 +418,6 @@ app.patch(
       const db = getDB();
       const collection = db.collection("donationRequests");
 
-      // Only own pending request can be edited
       const result = await collection.updateOne(
         {
           _id: new ObjectId(id),
@@ -469,6 +467,95 @@ app.patch(
       return res.status(500).json({
         success: false,
         message: "Failed to update donation request",
+      });
+    }
+  }
+);
+
+// ==========================================
+// API 4: UPDATE DONATION REQUEST STATUS
+// PATCH /api/donation-requests/:id/status
+// ==========================================
+app.patch(
+  "/api/donation-requests/:id/status",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status } = req.body;
+
+      // Validate request ID
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request ID",
+        });
+      }
+
+      // Only done or canceled are allowed
+      const allowedStatuses = ["done", "canceled"];
+
+      if (!allowedStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Status must be either done or canceled",
+        });
+      }
+
+      const db = getDB();
+      const collection = db.collection("donationRequests");
+
+      // Only own inprogress request can be updated
+      const result = await collection.updateOne(
+        {
+          _id: new ObjectId(id),
+          requesterId: req.user.id,
+          status: "inprogress",
+        },
+        {
+          $set: {
+            status,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        const existingRequest = await collection.findOne({
+          _id: new ObjectId(id),
+          requesterId: req.user.id,
+        });
+
+        if (!existingRequest) {
+          return res.status(404).json({
+            success: false,
+            message: "Donation request not found",
+          });
+        }
+
+        return res.status(400).json({
+          success: false,
+          message: "Only inprogress requests can be marked as done or canceled",
+        });
+      }
+
+      const updatedRequest = await collection.findOne({
+        _id: new ObjectId(id),
+        requesterId: req.user.id,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: `Donation request marked as ${status} successfully`,
+        data: updatedRequest,
+      });
+    } catch (error) {
+      console.error("Update Donation Request Status Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update donation request status",
       });
     }
   }
