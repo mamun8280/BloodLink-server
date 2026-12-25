@@ -4,7 +4,7 @@ import cors from "cors";
 import { ObjectId } from "mongodb";
 
 import chatbotRoutes from "./modules/chatbot/chatbot.routes.js";
-import { verifyAuth } from "./middlewares/verifyAuth.js";
+import { verifyAuth, authorizeRole } from "./middlewares/verifyAuth.js";
 import { getDB } from "./config/db.js";
 
 const app = express();
@@ -34,6 +34,32 @@ const getUserQuery = (userId) => {
   return { $or: queries };
 };
 
+// Reusable Profile Projection
+const profileProjection = {
+  name: 1,
+  email: 1,
+  image: 1,
+  phone: 1,
+  bloodGroup: 1,
+  district: 1,
+  upazila: 1,
+  role: 1,
+  status: 1,
+};
+
+// Reusable Profile Response
+const formatProfile = (user) => ({
+  name: user.name || "",
+  email: user.email || "",
+  image: user.image || "",
+  phone: user.phone || "",
+  bloodGroup: user.bloodGroup || "",
+  district: user.district || "",
+  upazila: user.upazila || "",
+  role: user.role || "donor",
+  status: user.status || "active",
+});
+
 // Health Check API
 app.get("/", (req, res) => {
   return res.status(200).json({
@@ -43,7 +69,9 @@ app.get("/", (req, res) => {
   });
 });
 
-// Get Logged-in User Profile API
+// ==========================================
+// GET LOGGED-IN USER PROFILE API
+// ==========================================
 app.get("/api/profile", verifyAuth, async (req, res) => {
   try {
     const db = getDB();
@@ -51,17 +79,7 @@ app.get("/api/profile", verifyAuth, async (req, res) => {
     const user = await db.collection("user").findOne(
       getUserQuery(req.user.id),
       {
-        projection: {
-          name: 1,
-          email: 1,
-          image: 1,
-          phone: 1,
-          bloodGroup: 1,
-          district: 1,
-          upazila: 1,
-          role: 1,
-          status: 1,
-        },
+        projection: profileProjection,
       }
     );
 
@@ -75,17 +93,7 @@ app.get("/api/profile", verifyAuth, async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Profile retrieved successfully",
-      data: {
-        name: user.name || "",
-        email: user.email || "",
-        image: user.image || "",
-        phone: user.phone || "",
-        bloodGroup: user.bloodGroup || "",
-        district: user.district || "",
-        upazila: user.upazila || "",
-        role: user.role || "donor",
-        status: user.status || "active",
-      },
+      data: formatProfile(user),
     });
   } catch (error) {
     console.error("Get Profile Error:", error);
@@ -97,12 +105,13 @@ app.get("/api/profile", verifyAuth, async (req, res) => {
   }
 });
 
-// Update Logged-in User Profile API
+// ==========================================
+// POST UPDATE LOGGED-IN USER PROFILE API
+// ==========================================
 app.post("/api/profile/update", verifyAuth, async (req, res) => {
   try {
     const db = getDB();
 
-    // Only these fields can be updated by the user
     const allowedFields = [
       "name",
       "image",
@@ -134,6 +143,19 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
       });
     }
 
+    if (
+      ("name" in updateData && !updateData.name) ||
+      ("phone" in updateData && !updateData.phone) ||
+      ("bloodGroup" in updateData && !updateData.bloodGroup) ||
+      ("district" in updateData && !updateData.district) ||
+      ("upazila" in updateData && !updateData.upazila)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Profile fields cannot be empty",
+      });
+    }
+
     const result = await db.collection("user").updateOne(
       getUserQuery(req.user.id),
       {
@@ -148,38 +170,24 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
       });
     }
 
-    // Return updated profile
     const updatedUser = await db.collection("user").findOne(
       getUserQuery(req.user.id),
       {
-        projection: {
-          name: 1,
-          email: 1,
-          image: 1,
-          phone: 1,
-          bloodGroup: 1,
-          district: 1,
-          upazila: 1,
-          role: 1,
-          status: 1,
-        },
+        projection: profileProjection,
       }
     );
+
+    if (!updatedUser) {
+      return res.status(404).json({
+        success: false,
+        message: "Updated profile not found",
+      });
+    }
 
     return res.status(200).json({
       success: true,
       message: "Profile updated successfully",
-      data: {
-        name: updatedUser.name || "",
-        email: updatedUser.email || "",
-        image: updatedUser.image || "",
-        phone: updatedUser.phone || "",
-        bloodGroup: updatedUser.bloodGroup || "",
-        district: updatedUser.district || "",
-        upazila: updatedUser.upazila || "",
-        role: updatedUser.role || "donor",
-        status: updatedUser.status || "active",
-      },
+      data: formatProfile(updatedUser),
     });
   } catch (error) {
     console.error("Update Profile Error:", error);
@@ -190,6 +198,84 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
     });
   }
 });
+
+// ==========================================
+// API 1: GET MY DONATION REQUESTS
+// GET /api/donation-requests/my
+// ==========================================
+app.get(
+  "/api/donation-requests/my",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const { status, page = 1, limit = 10 } = req.query;
+
+      const allowedStatuses = [
+        "pending",
+        "inprogress",
+        "done",
+        "canceled",
+      ];
+
+      // Validate status filter
+      if (status && !allowedStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request status",
+        });
+      }
+
+      // Validate pagination
+      const currentPage = Math.max(1, Number.parseInt(page, 10) || 1);
+      const pageLimit = Math.min(
+        100,
+        Math.max(1, Number.parseInt(limit, 10) || 10)
+      );
+
+      // Only the authenticated donor's requests
+      const query = {
+        requesterId: req.user.id,
+      };
+
+      if (status) {
+        query.status = status;
+      }
+
+      const collection = db.collection("donationRequests");
+
+      const total = await collection.countDocuments(query);
+
+      const requests = await collection
+        .find(query)
+        .sort({ createdAt: -1 })
+        .skip((currentPage - 1) * pageLimit)
+        .limit(pageLimit)
+        .toArray();
+
+      return res.status(200).json({
+        success: true,
+        message: "Your donation requests retrieved successfully",
+        data: requests,
+        pagination: {
+          total,
+          page: currentPage,
+          limit: pageLimit,
+          totalPages: Math.ceil(total / pageLimit),
+        },
+      });
+    } catch (error) {
+      console.error("Get My Donation Requests Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve your donation requests",
+      });
+    }
+  }
+);
 
 // Chatbot API
 app.use("/api/chatbot", chatbotRoutes);
