@@ -78,9 +78,7 @@ app.get("/api/profile", verifyAuth, async (req, res) => {
 
     const user = await db.collection("user").findOne(
       getUserQuery(req.user.id),
-      {
-        projection: profileProjection,
-      }
+      { projection: profileProjection }
     );
 
     if (!user) {
@@ -158,9 +156,7 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
 
     const result = await db.collection("user").updateOne(
       getUserQuery(req.user.id),
-      {
-        $set: updateData,
-      }
+      { $set: updateData }
     );
 
     if (result.matchedCount === 0) {
@@ -172,9 +168,7 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
 
     const updatedUser = await db.collection("user").findOne(
       getUserQuery(req.user.id),
-      {
-        projection: profileProjection,
-      }
+      { projection: profileProjection }
     );
 
     if (!updatedUser) {
@@ -485,7 +479,6 @@ app.patch(
       const { id } = req.params;
       const { status } = req.body;
 
-      // Validate request ID
       if (!ObjectId.isValid(id)) {
         return res.status(400).json({
           success: false,
@@ -493,7 +486,6 @@ app.patch(
         });
       }
 
-      // Only done or canceled are allowed
       const allowedStatuses = ["done", "canceled"];
 
       if (!allowedStatuses.includes(status)) {
@@ -506,7 +498,6 @@ app.patch(
       const db = getDB();
       const collection = db.collection("donationRequests");
 
-      // Only own inprogress request can be updated
       const result = await collection.updateOne(
         {
           _id: new ObjectId(id),
@@ -556,6 +547,69 @@ app.patch(
       return res.status(500).json({
         success: false,
         message: "Failed to update donation request status",
+      });
+    }
+  }
+);
+
+// ==========================================
+// API 5: DELETE DONATION REQUEST
+// DELETE /api/donation-requests/:id
+// ==========================================
+app.delete(
+  "/api/donation-requests/:id",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request ID",
+        });
+      }
+
+      const db = getDB();
+      const collection = db.collection("donationRequests");
+
+      // Delete only the authenticated donor's pending request
+      const result = await collection.deleteOne({
+        _id: new ObjectId(id),
+        requesterId: req.user.id,
+        status: "pending",
+      });
+
+      if (result.deletedCount === 0) {
+        const existingRequest = await collection.findOne({
+          _id: new ObjectId(id),
+          requesterId: req.user.id,
+        });
+
+        if (!existingRequest) {
+          return res.status(404).json({
+            success: false,
+            message: "Donation request not found",
+          });
+        }
+
+        return res.status(403).json({
+          success: false,
+          message: "Only pending donation requests can be deleted",
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Donation request deleted successfully",
+      });
+    } catch (error) {
+      console.error("Delete Donation Request Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to delete donation request",
       });
     }
   }
