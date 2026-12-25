@@ -194,6 +194,190 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
 });
 
 // ==========================================
+// API 0: CREATE DONATION REQUEST
+// POST /api/donation-requests
+// ==========================================
+app.post(
+  "/api/donation-requests",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const {
+        recipientName,
+        recipientDistrict,
+        recipientUpazila,
+        hospitalName,
+        fullAddress,
+        bloodGroup,
+        donationDate,
+        donationTime,
+        requestMessage,
+      } = req.body;
+
+      // Validate required fields
+      const requiredFields = {
+        recipientName,
+        recipientDistrict,
+        recipientUpazila,
+        hospitalName,
+        fullAddress,
+        bloodGroup,
+        donationDate,
+        donationTime,
+        requestMessage,
+      };
+
+      for (const [field, value] of Object.entries(requiredFields)) {
+        if (typeof value !== "string" || !value.trim()) {
+          return res.status(400).json({
+            success: false,
+            message: `${field} is required`,
+          });
+        }
+      }
+
+      // Clean input values
+      const cleanData = {
+        recipientName: recipientName.trim(),
+        recipientDistrict: recipientDistrict.trim(),
+        recipientUpazila: recipientUpazila.trim(),
+        hospitalName: hospitalName.trim(),
+        fullAddress: fullAddress.trim(),
+        bloodGroup: bloodGroup.trim().toUpperCase(),
+        donationDate: donationDate.trim(),
+        donationTime: donationTime.trim(),
+        requestMessage: requestMessage.trim(),
+      };
+
+      // Validate field lengths
+      if (cleanData.recipientName.length > 100) {
+        return res.status(400).json({
+          success: false,
+          message: "Recipient name cannot exceed 100 characters",
+        });
+      }
+
+      if (cleanData.hospitalName.length > 150) {
+        return res.status(400).json({
+          success: false,
+          message: "Hospital name cannot exceed 150 characters",
+        });
+      }
+
+      if (cleanData.fullAddress.length > 250) {
+        return res.status(400).json({
+          success: false,
+          message: "Full address cannot exceed 250 characters",
+        });
+      }
+
+      if (cleanData.requestMessage.length > 1000) {
+        return res.status(400).json({
+          success: false,
+          message: "Request message cannot exceed 1000 characters",
+        });
+      }
+
+      // Validate blood group
+      const allowedBloodGroups = [
+        "A+",
+        "A-",
+        "B+",
+        "B-",
+        "AB+",
+        "AB-",
+        "O+",
+        "O-",
+      ];
+
+      if (!allowedBloodGroups.includes(cleanData.bloodGroup)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid blood group",
+        });
+      }
+
+      // Validate date format
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanData.donationDate)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation date",
+        });
+      }
+
+      const parsedDate = new Date(
+        `${cleanData.donationDate}T00:00:00`
+      );
+
+      if (
+        Number.isNaN(parsedDate.getTime()) ||
+        parsedDate.toISOString().slice(0, 10) !== cleanData.donationDate
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation date",
+        });
+      }
+
+      // Validate time format
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(cleanData.donationTime)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation time",
+        });
+      }
+
+      // Get requester information from authenticated user
+      if (!req.user.id || !req.user.name || !req.user.email) {
+        return res.status(400).json({
+          success: false,
+          message: "Requester account information is incomplete",
+        });
+      }
+
+      // Create donation request document
+      const newRequest = {
+        requesterId: req.user.id,
+        requesterName: req.user.name,
+        requesterEmail: req.user.email,
+
+        ...cleanData,
+
+        status: "pending",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const result = await db
+        .collection("donationRequests")
+        .insertOne(newRequest);
+
+      const savedRequest = await db
+        .collection("donationRequests")
+        .findOne({
+          _id: result.insertedId,
+        });
+
+      return res.status(201).json({
+        success: true,
+        message: "Donation request created successfully",
+        data: savedRequest,
+      });
+    } catch (error) {
+      console.error("Create Donation Request Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to create donation request",
+      });
+    }
+  }
+);
+
+// ==========================================
 // API 1: GET MY DONATION REQUESTS
 // GET /api/donation-requests/my
 // ==========================================
