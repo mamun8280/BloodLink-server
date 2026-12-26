@@ -1571,6 +1571,119 @@ app.patch(
 
 
 
+ // ==========================================
+ // ADMIN API 8: UPDATE USER ROLE
+ // ==========================================
+
+app.patch(
+  "/api/admin/users/:id/role",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { role } = req.body;
+
+      // Validate MongoDB ObjectId
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid user ID",
+        });
+      }
+
+      // Allowed role changes
+      const allowedRoles = ["volunteer", "admin"];
+
+      if (!allowedRoles.includes(role)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid role. Allowed roles: volunteer, admin",
+        });
+      }
+
+      // Prevent changing own role
+      if (id === req.user.id) {
+        return res.status(400).send({
+          success: false,
+          message: "You cannot change your own role",
+        });
+      }
+
+      const usersCollection = db.collection("user");
+
+      const user = await usersCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!user) {
+        return res.status(404).send({
+          success: false,
+          message: "User not found",
+        });
+      }
+
+      // Existing role (default donor)
+      const currentRole = user.role || "donor";
+
+      // Only allow Donor -> Volunteer/Admin
+      // and Volunteer -> Admin
+      const allowedTransitions = {
+        donor: ["volunteer", "admin"],
+        volunteer: ["admin"],
+      };
+
+      if (
+        !allowedTransitions[currentRole] ||
+        !allowedTransitions[currentRole].includes(role)
+      ) {
+        return res.status(400).send({
+          success: false,
+          message: `Cannot change role from ${currentRole} to ${role}`,
+        });
+      }
+
+      const result = await usersCollection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            role,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.modifiedCount === 0) {
+        return res.status(400).send({
+          success: false,
+          message: "User role was not updated",
+        });
+      }
+
+      return res.status(200).send({
+        success: true,
+        message: `User role updated from ${currentRole} to ${role} successfully`,
+        data: {
+          id: id,
+          name: user.name,
+          email: user.email,
+          previousRole: currentRole,
+          role,
+        },
+      });
+    } catch (error) {
+      console.error("Admin Update User Role Error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Failed to update user role",
+      });
+    }
+  }
+);
+
+
+
 // ==========================================
 // CHATBOT API
 // ==========================================
