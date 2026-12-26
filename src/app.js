@@ -1440,6 +1440,60 @@ app.patch(
   }
 );
 
+
+
+
+ // ==========================================
+ // ADMIN API 5: DELETE ANY DONATION REQUEST
+ // DELETE /api/admin/donation-requests/:id
+ // ADMIN ONLY
+ // ==========================================
+ app.delete(
+   "/api/admin/donation-requests/:id",
+   verifyAuth,
+   authorizeRole("admin"),
+   async (req, res) => {
+     try {
+       const { id } = req.params;
+
+       if (!ObjectId.isValid(id)) {
+         return res.status(400).json({
+           success: false,
+           message: "Invalid donation request ID",
+         });
+       }
+
+       const db = getDB();
+       const collection = db.collection("donationRequests");
+
+       const result = await collection.deleteOne({
+         _id: new ObjectId(id),
+       });
+
+       if (result.deletedCount === 0) {
+         return res.status(404).json({
+           success: false,
+           message: "Donation request not found",
+         });
+       }
+
+       return res.status(200).json({
+         success: true,
+         message: "Donation request deleted successfully by admin",
+       });
+     } catch (error) {
+       console.error("Admin Delete Donation Request Error:", error);
+
+       return res.status(500).json({
+         success: false,
+         message: "Failed to delete donation request",
+       });
+     }
+   }
+ );
+
+
+
 // ==========================================
 // CHATBOT API
 // ==========================================
