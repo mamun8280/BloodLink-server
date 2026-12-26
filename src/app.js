@@ -1684,6 +1684,114 @@ app.patch(
 
 
 
+ // ==========================================
+// ADMIN API 9: BLOCK / UNBLOCK USER
+// ==========================================
+
+app.patch(
+  "/api/admin/users/:id/status",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status } = req.body;
+
+      // Validate MongoDB ObjectId
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid user ID",
+        });
+      }
+
+      // Validate status
+      const allowedStatuses = ["active", "blocked"];
+
+      if (!allowedStatuses.includes(status)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid status. Allowed: active, blocked",
+        });
+      }
+
+      // Prevent blocking or changing own status
+      if (id === req.user.id) {
+        return res.status(400).send({
+          success: false,
+          message: "You cannot change your own account status",
+        });
+      }
+
+      const usersCollection = db.collection("user");
+
+      const user = await usersCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      if (!user) {
+        return res.status(404).send({
+          success: false,
+          message: "User not found",
+        });
+      }
+
+      const currentStatus = user.status || "active";
+
+      if (currentStatus === status) {
+        return res.status(200).send({
+          success: true,
+          message: `User is already ${status}`,
+          data: {
+            id,
+            name: user.name,
+            email: user.email,
+            status: currentStatus,
+          },
+        });
+      }
+
+      const result = await usersCollection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            status,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.modifiedCount === 0) {
+        return res.status(400).send({
+          success: false,
+          message: "User status was not updated",
+        });
+      }
+
+      return res.status(200).send({
+        success: true,
+        message: `User ${status === "blocked" ? "blocked" : "unblocked"} successfully`,
+        data: {
+          id,
+          name: user.name,
+          email: user.email,
+          previousStatus: currentStatus,
+          status,
+        },
+      });
+    } catch (error) {
+      console.error("Admin Block/Unblock User Error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Failed to update user status",
+      });
+    }
+  }
+);
+
+
+
 // ==========================================
 // CHATBOT API
 // ==========================================
