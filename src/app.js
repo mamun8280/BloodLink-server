@@ -46,13 +46,8 @@ const getUserQuery = (userId) => {
 const getRequesterQuery = (user) => {
   const requesterIds = new Set();
 
-  if (user?.id) {
-    requesterIds.add(String(user.id));
-  }
-
-  if (user?._id) {
-    requesterIds.add(String(user._id));
-  }
+  if (user?.id) requesterIds.add(String(user.id));
+  if (user?._id) requesterIds.add(String(user._id));
 
   const conditions = [];
 
@@ -60,15 +55,11 @@ const getRequesterQuery = (user) => {
     conditions.push({ requesterId: id });
 
     if (ObjectId.isValid(id)) {
-      conditions.push({
-        requesterId: new ObjectId(id),
-      });
+      conditions.push({ requesterId: new ObjectId(id) });
     }
   }
 
-  return {
-    $or: conditions,
-  };
+  return { $or: conditions };
 };
 
 // ==========================================
@@ -399,7 +390,6 @@ app.post(
         });
       }
 
-      // Every request gets the same authenticated account ID.
       const newRequest = {
         requesterId: String(requesterId),
         requesterName: req.user.name,
@@ -472,7 +462,6 @@ app.get(
         Math.max(1, Number.parseInt(limit, 10) || 10)
       );
 
-      // Match both string and ObjectId requester IDs.
       const ownerQuery = getRequesterQuery(req.user);
 
       const query = status
@@ -932,7 +921,7 @@ app.delete(
 );
 
 // ==========================================
-// API 6: ADMIN DASHBOARD STATISTICS
+// ADMIN API 1: DASHBOARD STATISTICS
 // GET /api/admin/dashboard/stats
 // ADMIN ONLY
 // ==========================================
@@ -947,8 +936,6 @@ app.get(
       const usersCollection = db.collection("user");
       const donationCollection = db.collection("donationRequests");
 
-      // Count donors.
-      // Missing/null/empty role is treated as donor.
       const donorQuery = {
         $or: [
           { role: "donor" },
@@ -958,11 +945,10 @@ app.get(
         ],
       };
 
-      const [totalDonors, totalDonationRequests] =
-        await Promise.all([
-          usersCollection.countDocuments(donorQuery),
-          donationCollection.countDocuments({}),
-        ]);
+      const [totalDonors, totalDonationRequests] = await Promise.all([
+        usersCollection.countDocuments(donorQuery),
+        donationCollection.countDocuments({}),
+      ]);
 
       return res.status(200).json({
         success: true,
@@ -978,6 +964,163 @@ app.get(
       return res.status(500).json({
         success: false,
         message: "Failed to retrieve admin dashboard statistics",
+      });
+    }
+  }
+);
+
+// ==========================================
+// ADMIN API 2: GET ALL USERS
+// GET /api/admin/users
+// ADMIN ONLY
+// ==========================================
+app.get(
+  "/api/admin/users",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const usersCollection = db.collection("user");
+
+      const {
+        search = "",
+        role = "",
+        status = "",
+        page = 1,
+        limit = 10,
+      } = req.query;
+
+      const allowedRoles = ["donor", "volunteer", "admin"];
+
+      if (role && !allowedRoles.includes(role)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid user role",
+        });
+      }
+
+      const allowedStatuses = ["active", "blocked"];
+
+      if (status && !allowedStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid account status",
+        });
+      }
+
+      if (typeof search !== "string" || search.length > 100) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid search value",
+        });
+      }
+
+      const currentPage = Math.max(
+        1,
+        Number.parseInt(page, 10) || 1
+      );
+
+      const pageLimit = Math.min(
+        100,
+        Math.max(1, Number.parseInt(limit, 10) || 10)
+      );
+
+      const conditions = [];
+
+      if (role === "donor") {
+        conditions.push({
+          $or: [
+            { role: "donor" },
+            { role: { $exists: false } },
+            { role: null },
+            { role: "" },
+          ],
+        });
+      } else if (role) {
+        conditions.push({ role });
+      }
+
+      if (status) {
+        conditions.push({ status });
+      }
+
+      const cleanSearch = search.trim();
+
+      if (cleanSearch) {
+        const escapedSearch = cleanSearch.replace(
+          /[.*+?^${}()|[\]\\]/g,
+          "\\$&"
+        );
+
+        const searchRegex = new RegExp(escapedSearch, "i");
+
+        conditions.push({
+          $or: [
+            { name: searchRegex },
+            { email: searchRegex },
+          ],
+        });
+      }
+
+      const query = conditions.length > 0
+        ? { $and: conditions }
+        : {};
+
+      // Never return password or authentication-sensitive fields.
+      const userProjection = {
+        name: 1,
+        email: 1,
+        image: 1,
+        phone: 1,
+        bloodGroup: 1,
+        district: 1,
+        upazila: 1,
+        role: 1,
+        status: 1,
+        createdAt: 1,
+      };
+
+      const total = await usersCollection.countDocuments(query);
+
+      const users = await usersCollection
+        .find(query, { projection: userProjection })
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((currentPage - 1) * pageLimit)
+        .limit(pageLimit)
+        .toArray();
+
+      const formattedUsers = users.map((user) => ({
+        _id: user._id,
+        name: user.name || "",
+        email: user.email || "",
+        image: user.image || "",
+        phone: user.phone || "",
+        bloodGroup: user.bloodGroup || "",
+        district: user.district || "",
+        upazila: user.upazila || "",
+        role: user.role || "donor",
+        status: user.status || "active",
+        createdAt: user.createdAt || null,
+      }));
+
+      return res.status(200).json({
+        success: true,
+        message: "Users retrieved successfully",
+        data: formattedUsers,
+        pagination: {
+          total,
+          page: currentPage,
+          limit: pageLimit,
+          totalPages: Math.ceil(total / pageLimit),
+        },
+      });
+    } catch (error) {
+      console.error("Admin Get All Users Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve users",
       });
     }
   }
