@@ -9,7 +9,9 @@ import { getDB } from "./config/db.js";
 
 const app = express();
 
-// CORS Configuration
+// ==========================================
+// CORS CONFIGURATION
+// ==========================================
 app.use(
   cors({
     origin: ["http://localhost:3000"],
@@ -19,22 +21,59 @@ app.use(
   })
 );
 
-// Middleware
+// ==========================================
+// MIDDLEWARE
+// ==========================================
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Reusable MongoDB User Query
+// ==========================================
+// REUSABLE USER QUERY
+// ==========================================
 const getUserQuery = (userId) => {
-  const queries = [{ _id: userId }];
+  const queries = [{ _id: String(userId) }];
 
-  if (ObjectId.isValid(userId)) {
-    queries.push({ _id: new ObjectId(userId) });
+  if (ObjectId.isValid(String(userId))) {
+    queries.push({ _id: new ObjectId(String(userId)) });
   }
 
   return { $or: queries };
 };
 
-// Reusable Profile Projection
+// ==========================================
+// REUSABLE DONATION REQUEST OWNER QUERY
+// ==========================================
+const getRequesterQuery = (user) => {
+  const requesterIds = new Set();
+
+  if (user?.id) {
+    requesterIds.add(String(user.id));
+  }
+
+  if (user?._id) {
+    requesterIds.add(String(user._id));
+  }
+
+  const conditions = [];
+
+  for (const id of requesterIds) {
+    conditions.push({ requesterId: id });
+
+    if (ObjectId.isValid(id)) {
+      conditions.push({
+        requesterId: new ObjectId(id),
+      });
+    }
+  }
+
+  return {
+    $or: conditions,
+  };
+};
+
+// ==========================================
+// PROFILE PROJECTION
+// ==========================================
 const profileProjection = {
   name: 1,
   email: 1,
@@ -47,7 +86,9 @@ const profileProjection = {
   status: 1,
 };
 
-// Reusable Profile Response
+// ==========================================
+// FORMAT PROFILE
+// ==========================================
 const formatProfile = (user) => ({
   name: user.name || "",
   email: user.email || "",
@@ -60,7 +101,9 @@ const formatProfile = (user) => ({
   status: user.status || "active",
 });
 
-// Health Check API
+// ==========================================
+// HEALTH CHECK API
+// ==========================================
 app.get("/", (req, res) => {
   return res.status(200).json({
     success: true,
@@ -70,7 +113,8 @@ app.get("/", (req, res) => {
 });
 
 // ==========================================
-// GET LOGGED-IN USER PROFILE API
+// GET LOGGED-IN USER PROFILE
+// GET /api/profile
 // ==========================================
 app.get("/api/profile", verifyAuth, async (req, res) => {
   try {
@@ -104,7 +148,8 @@ app.get("/api/profile", verifyAuth, async (req, res) => {
 });
 
 // ==========================================
-// POST UPDATE LOGGED-IN USER PROFILE API
+// UPDATE LOGGED-IN USER PROFILE
+// POST /api/profile/update
 // ==========================================
 app.post("/api/profile/update", verifyAuth, async (req, res) => {
   try {
@@ -217,7 +262,6 @@ app.post(
         requestMessage,
       } = req.body;
 
-      // Validate required fields
       const requiredFields = {
         recipientName,
         recipientDistrict,
@@ -227,7 +271,6 @@ app.post(
         bloodGroup,
         donationDate,
         donationTime,
-        requestMessage,
       };
 
       for (const [field, value] of Object.entries(requiredFields)) {
@@ -239,7 +282,16 @@ app.post(
         }
       }
 
-      // Clean input values
+      if (
+        requestMessage !== undefined &&
+        typeof requestMessage !== "string"
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Request message must be a string",
+        });
+      }
+
       const cleanData = {
         recipientName: recipientName.trim(),
         recipientDistrict: recipientDistrict.trim(),
@@ -249,10 +301,12 @@ app.post(
         bloodGroup: bloodGroup.trim().toUpperCase(),
         donationDate: donationDate.trim(),
         donationTime: donationTime.trim(),
-        requestMessage: requestMessage.trim(),
+        requestMessage:
+          typeof requestMessage === "string"
+            ? requestMessage.trim()
+            : "",
       };
 
-      // Validate field lengths
       if (cleanData.recipientName.length > 100) {
         return res.status(400).json({
           success: false,
@@ -281,7 +335,6 @@ app.post(
         });
       }
 
-      // Validate blood group
       const allowedBloodGroups = [
         "A+",
         "A-",
@@ -300,21 +353,28 @@ app.post(
         });
       }
 
-      // Validate date format
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanData.donationDate)) {
+      // Validate date
+      const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(
+        cleanData.donationDate
+      );
+
+      if (!dateMatch) {
         return res.status(400).json({
           success: false,
           message: "Invalid donation date",
         });
       }
 
-      const parsedDate = new Date(
-        `${cleanData.donationDate}T00:00:00`
-      );
+      const year = Number(dateMatch[1]);
+      const month = Number(dateMatch[2]);
+      const day = Number(dateMatch[3]);
+
+      const parsedDate = new Date(Date.UTC(year, month - 1, day));
 
       if (
-        Number.isNaN(parsedDate.getTime()) ||
-        parsedDate.toISOString().slice(0, 10) !== cleanData.donationDate
+        parsedDate.getUTCFullYear() !== year ||
+        parsedDate.getUTCMonth() !== month - 1 ||
+        parsedDate.getUTCDate() !== day
       ) {
         return res.status(400).json({
           success: false,
@@ -322,7 +382,7 @@ app.post(
         });
       }
 
-      // Validate time format
+      // Validate time
       if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(cleanData.donationTime)) {
         return res.status(400).json({
           success: false,
@@ -330,22 +390,21 @@ app.post(
         });
       }
 
-      // Get requester information from authenticated user
-      if (!req.user.id || !req.user.name || !req.user.email) {
+      const requesterId = req.user?.id || req.user?._id;
+
+      if (!requesterId || !req.user.name || !req.user.email) {
         return res.status(400).json({
           success: false,
           message: "Requester account information is incomplete",
         });
       }
 
-      // Create donation request document
+      // Every request gets the same authenticated account ID.
       const newRequest = {
-        requesterId: req.user.id,
+        requesterId: String(requesterId),
         requesterName: req.user.name,
         requesterEmail: req.user.email,
-
         ...cleanData,
-
         status: "pending",
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -357,9 +416,7 @@ app.post(
 
       const savedRequest = await db
         .collection("donationRequests")
-        .findOne({
-          _id: result.insertedId,
-        });
+        .findOne({ _id: result.insertedId });
 
       return res.status(201).json({
         success: true,
@@ -388,6 +445,7 @@ app.get(
   async (req, res) => {
     try {
       const db = getDB();
+
       const { status, page = 1, limit = 10 } = req.query;
 
       const allowedStatuses = [
@@ -404,29 +462,42 @@ app.get(
         });
       }
 
-      const currentPage = Math.max(1, Number.parseInt(page, 10) || 1);
+      const currentPage = Math.max(
+        1,
+        Number.parseInt(page, 10) || 1
+      );
+
       const pageLimit = Math.min(
         100,
         Math.max(1, Number.parseInt(limit, 10) || 10)
       );
 
-      const query = {
-        requesterId: req.user.id,
-      };
+      // Match both string and ObjectId requester IDs.
+      const ownerQuery = getRequesterQuery(req.user);
 
-      if (status) {
-        query.status = status;
-      }
+      const query = status
+        ? { $and: [ownerQuery, { status }] }
+        : ownerQuery;
 
       const collection = db.collection("donationRequests");
+
       const total = await collection.countDocuments(query);
 
       const requests = await collection
         .find(query)
-        .sort({ createdAt: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .skip((currentPage - 1) * pageLimit)
         .limit(pageLimit)
         .toArray();
+
+      console.log("My Donation Requests Debug:", {
+        userId: req.user?.id,
+        userObjectId: req.user?._id,
+        email: req.user?.email,
+        totalRequests: total,
+        returnedRequests: requests.length,
+        page: currentPage,
+      });
 
       return res.status(200).json({
         success: true,
@@ -451,7 +522,7 @@ app.get(
 );
 
 // ==========================================
-// API 2: GET SINGLE DONATION REQUEST DETAILS
+// API 2: GET SINGLE DONATION REQUEST
 // GET /api/donation-requests/:id
 // ==========================================
 app.get(
@@ -473,7 +544,7 @@ app.get(
 
       const request = await db.collection("donationRequests").findOne({
         _id: new ObjectId(id),
-        requesterId: req.user.id,
+        ...getRequesterQuery(req.user),
       });
 
       if (!request) {
@@ -585,11 +656,67 @@ app.patch(
 
       if (
         "bloodGroup" in updateData &&
-        !allowedBloodGroups.includes(updateData.bloodGroup)
+        !allowedBloodGroups.includes(updateData.bloodGroup.toUpperCase())
       ) {
         return res.status(400).json({
           success: false,
           message: "Invalid blood group",
+        });
+      }
+
+      if ("bloodGroup" in updateData) {
+        updateData.bloodGroup = updateData.bloodGroup.toUpperCase();
+      }
+
+      // Validate date
+      if ("donationDate" in updateData) {
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(
+          updateData.donationDate
+        );
+
+        if (!match) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid donation date",
+          });
+        }
+
+        const year = Number(match[1]);
+        const month = Number(match[2]);
+        const day = Number(match[3]);
+
+        const date = new Date(Date.UTC(year, month - 1, day));
+
+        if (
+          date.getUTCFullYear() !== year ||
+          date.getUTCMonth() !== month - 1 ||
+          date.getUTCDate() !== day
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid donation date",
+          });
+        }
+      }
+
+      // Validate time
+      if (
+        "donationTime" in updateData &&
+        !/^([01]\d|2[0-3]):[0-5]\d$/.test(updateData.donationTime)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation time",
+        });
+      }
+
+      if (
+        "requestMessage" in updateData &&
+        updateData.requestMessage.length > 1000
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Request message cannot exceed 1000 characters",
         });
       }
 
@@ -599,8 +726,10 @@ app.patch(
       const result = await collection.updateOne(
         {
           _id: new ObjectId(id),
-          requesterId: req.user.id,
-          status: "pending",
+          $and: [
+            getRequesterQuery(req.user),
+            { status: "pending" },
+          ],
         },
         {
           $set: {
@@ -613,7 +742,7 @@ app.patch(
       if (result.matchedCount === 0) {
         const existingRequest = await collection.findOne({
           _id: new ObjectId(id),
-          requesterId: req.user.id,
+          ...getRequesterQuery(req.user),
         });
 
         if (!existingRequest) {
@@ -631,7 +760,7 @@ app.patch(
 
       const updatedRequest = await collection.findOne({
         _id: new ObjectId(id),
-        requesterId: req.user.id,
+        ...getRequesterQuery(req.user),
       });
 
       return res.status(200).json({
@@ -685,8 +814,10 @@ app.patch(
       const result = await collection.updateOne(
         {
           _id: new ObjectId(id),
-          requesterId: req.user.id,
-          status: "inprogress",
+          $and: [
+            getRequesterQuery(req.user),
+            { status: "inprogress" },
+          ],
         },
         {
           $set: {
@@ -699,7 +830,7 @@ app.patch(
       if (result.matchedCount === 0) {
         const existingRequest = await collection.findOne({
           _id: new ObjectId(id),
-          requesterId: req.user.id,
+          ...getRequesterQuery(req.user),
         });
 
         if (!existingRequest) {
@@ -717,7 +848,7 @@ app.patch(
 
       const updatedRequest = await collection.findOne({
         _id: new ObjectId(id),
-        requesterId: req.user.id,
+        ...getRequesterQuery(req.user),
       });
 
       return res.status(200).json({
@@ -758,17 +889,18 @@ app.delete(
       const db = getDB();
       const collection = db.collection("donationRequests");
 
-      // Delete only the authenticated donor's pending request
       const result = await collection.deleteOne({
         _id: new ObjectId(id),
-        requesterId: req.user.id,
-        status: "pending",
+        $and: [
+          getRequesterQuery(req.user),
+          { status: "pending" },
+        ],
       });
 
       if (result.deletedCount === 0) {
         const existingRequest = await collection.findOne({
           _id: new ObjectId(id),
-          requesterId: req.user.id,
+          ...getRequesterQuery(req.user),
         });
 
         if (!existingRequest) {
@@ -799,10 +931,66 @@ app.delete(
   }
 );
 
-// Chatbot API
+// ==========================================
+// API 6: ADMIN DASHBOARD STATISTICS
+// GET /api/admin/dashboard/stats
+// ADMIN ONLY
+// ==========================================
+app.get(
+  "/api/admin/dashboard/stats",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const usersCollection = db.collection("user");
+      const donationCollection = db.collection("donationRequests");
+
+      // Count donors.
+      // Missing/null/empty role is treated as donor.
+      const donorQuery = {
+        $or: [
+          { role: "donor" },
+          { role: { $exists: false } },
+          { role: null },
+          { role: "" },
+        ],
+      };
+
+      const [totalDonors, totalDonationRequests] =
+        await Promise.all([
+          usersCollection.countDocuments(donorQuery),
+          donationCollection.countDocuments({}),
+        ]);
+
+      return res.status(200).json({
+        success: true,
+        message: "Admin dashboard statistics retrieved successfully",
+        data: {
+          totalDonors,
+          totalDonationRequests,
+        },
+      });
+    } catch (error) {
+      console.error("Admin Dashboard Statistics Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve admin dashboard statistics",
+      });
+    }
+  }
+);
+
+// ==========================================
+// CHATBOT API
+// ==========================================
 app.use("/api/chatbot", chatbotRoutes);
 
-// 404 Handler
+// ==========================================
+// 404 HANDLER
+// ==========================================
 app.use((req, res) => {
   return res.status(404).json({
     success: false,
