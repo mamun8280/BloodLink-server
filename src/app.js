@@ -1495,6 +1495,83 @@ app.patch(
 
 
 // ==========================================
+// ADMIN API 6: UPDATE ANY DONATION REQUEST STATUS
+// ==========================================
+
+app.patch(
+  "/api/admin/donation-requests/:id/status",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status } = req.body;
+
+      // Validate MongoDB ObjectId
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid donation request ID",
+        });
+      }
+
+      // Allowed statuses
+      const allowedStatuses = [
+        "pending",
+        "inprogress",
+        "done",
+        "canceled",
+      ];
+
+      if (!status || !allowedStatuses.includes(status)) {
+        return res.status(400).send({
+          success: false,
+          message: "Invalid status. Allowed: pending, inprogress, done, canceled",
+        });
+      }
+
+      const donationRequestsCollection = db.collection("donationRequests");
+
+      const result = await donationRequestsCollection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            status,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).send({
+          success: false,
+          message: "Donation request not found",
+        });
+      }
+
+      const updatedRequest = await donationRequestsCollection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      return res.status(200).send({
+        success: true,
+        message: "Donation request status updated successfully",
+        data: updatedRequest,
+      });
+    } catch (error) {
+      console.error("Admin Update Donation Request Status Error:", error);
+
+      return res.status(500).send({
+        success: false,
+        message: "Failed to update donation request status",
+      });
+    }
+  }
+);
+
+
+
+// ==========================================
 // CHATBOT API
 // ==========================================
 app.use("/api/chatbot", chatbotRoutes);
