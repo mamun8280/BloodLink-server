@@ -28,21 +28,19 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // ==========================================
-// REUSABLE USER QUERY
+// REUSABLE HELPERS
 // ==========================================
 const getUserQuery = (userId) => {
-  const queries = [{ _id: String(userId) }];
+  const id = String(userId);
+  const queries = [{ _id: id }];
 
-  if (ObjectId.isValid(String(userId))) {
-    queries.push({ _id: new ObjectId(String(userId)) });
+  if (ObjectId.isValid(id)) {
+    queries.push({ _id: new ObjectId(id) });
   }
 
   return { $or: queries };
 };
 
-// ==========================================
-// REUSABLE DONATION REQUEST OWNER QUERY
-// ==========================================
 const getRequesterQuery = (user) => {
   const requesterIds = new Set();
 
@@ -62,9 +60,29 @@ const getRequesterQuery = (user) => {
   return { $or: conditions };
 };
 
-// ==========================================
-// PROFILE PROJECTION
-// ==========================================
+const isValidDonationDate = (value) => {
+  if (typeof value !== "string") return false;
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+
+  const date = new Date(Date.UTC(year, month - 1, day));
+
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+};
+
+const isValidDonationTime = (value) =>
+  typeof value === "string" &&
+  /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+
 const profileProjection = {
   name: 1,
   email: 1,
@@ -77,9 +95,6 @@ const profileProjection = {
   status: 1,
 };
 
-// ==========================================
-// FORMAT PROFILE
-// ==========================================
 const formatProfile = (user) => ({
   name: user.name || "",
   email: user.email || "",
@@ -91,6 +106,27 @@ const formatProfile = (user) => ({
   role: user.role || "donor",
   status: user.status || "active",
 });
+
+const allowedBloodGroups = [
+  "A+",
+  "A-",
+  "B+",
+  "B-",
+  "AB+",
+  "AB-",
+  "O+",
+  "O-",
+];
+
+const allowedDonationStatuses = [
+  "pending",
+  "inprogress",
+  "done",
+  "canceled",
+];
+
+const escapeRegex = (value) =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // ==========================================
 // HEALTH CHECK API
@@ -177,22 +213,31 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
       });
     }
 
-    if (
-      ("name" in updateData && !updateData.name) ||
-      ("phone" in updateData && !updateData.phone) ||
-      ("bloodGroup" in updateData && !updateData.bloodGroup) ||
-      ("district" in updateData && !updateData.district) ||
-      ("upazila" in updateData && !updateData.upazila)
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Profile fields cannot be empty",
-      });
+    const requiredFields = [
+      "name",
+      "phone",
+      "bloodGroup",
+      "district",
+      "upazila",
+    ];
+
+    for (const field of requiredFields) {
+      if (field in updateData && !updateData[field]) {
+        return res.status(400).json({
+          success: false,
+          message: "Profile fields cannot be empty",
+        });
+      }
     }
 
     const result = await db.collection("user").updateOne(
       getUserQuery(req.user.id),
-      { $set: updateData }
+      {
+        $set: {
+          ...updateData,
+          updatedAt: new Date(),
+        },
+      }
     );
 
     if (result.matchedCount === 0) {
@@ -206,13 +251,6 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
       getUserQuery(req.user.id),
       { projection: profileProjection }
     );
-
-    if (!updatedUser) {
-      return res.status(404).json({
-        success: false,
-        message: "Updated profile not found",
-      });
-    }
 
     return res.status(200).json({
       success: true,
@@ -240,6 +278,25 @@ app.post(
   async (req, res) => {
     try {
       const db = getDB();
+
+      const currentUser = await db.collection("user").findOne(
+        getUserQuery(req.user.id)
+      );
+
+      if (!currentUser) {
+        return res.status(404).json({
+          success: false,
+          message: "User account not found",
+        });
+      }
+
+      if (currentUser.status === "blocked") {
+        return res.status(403).json({
+          success: false,
+          message:
+            "Your account is blocked. You cannot create donation requests.",
+        });
+      }
 
       const {
         recipientName,
@@ -326,10 +383,6 @@ app.post(
         });
       }
 
-      const allowedBloodGroups = [
-        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-",
-      ];
-
       if (!allowedBloodGroups.includes(cleanData.bloodGroup)) {
         return res.status(400).json({
           success: false,
@@ -337,35 +390,14 @@ app.post(
         });
       }
 
-      const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(
-        cleanData.donationDate
-      );
-
-      if (!dateMatch) {
+      if (!isValidDonationDate(cleanData.donationDate)) {
         return res.status(400).json({
           success: false,
           message: "Invalid donation date",
         });
       }
 
-      const year = Number(dateMatch[1]);
-      const month = Number(dateMatch[2]);
-      const day = Number(dateMatch[3]);
-
-      const parsedDate = new Date(Date.UTC(year, month - 1, day));
-
-      if (
-        parsedDate.getUTCFullYear() !== year ||
-        parsedDate.getUTCMonth() !== month - 1 ||
-        parsedDate.getUTCDate() !== day
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid donation date",
-        });
-      }
-
-      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(cleanData.donationTime)) {
+      if (!isValidDonationTime(cleanData.donationTime)) {
         return res.status(400).json({
           success: false,
           message: "Invalid donation time",
@@ -426,17 +458,9 @@ app.get(
   async (req, res) => {
     try {
       const db = getDB();
-
       const { status, page = 1, limit = 10 } = req.query;
 
-      const allowedStatuses = [
-        "pending",
-        "inprogress",
-        "done",
-        "canceled",
-      ];
-
-      if (status && !allowedStatuses.includes(status)) {
+      if (status && !allowedDonationStatuses.includes(status)) {
         return res.status(400).json({
           success: false,
           message: "Invalid donation request status",
@@ -460,7 +484,6 @@ app.get(
         : ownerQuery;
 
       const collection = db.collection("donationRequests");
-
       const total = await collection.countDocuments(query);
 
       const requests = await collection
@@ -614,57 +637,30 @@ app.patch(
         }
       }
 
-      const allowedBloodGroups = [
-        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-",
-      ];
+      if ("bloodGroup" in updateData) {
+        updateData.bloodGroup = updateData.bloodGroup.toUpperCase();
+
+        if (!allowedBloodGroups.includes(updateData.bloodGroup)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid blood group",
+          });
+        }
+      }
 
       if (
-        "bloodGroup" in updateData &&
-        !allowedBloodGroups.includes(updateData.bloodGroup.toUpperCase())
+        "donationDate" in updateData &&
+        !isValidDonationDate(updateData.donationDate)
       ) {
         return res.status(400).json({
           success: false,
-          message: "Invalid blood group",
+          message: "Invalid donation date",
         });
-      }
-
-      if ("bloodGroup" in updateData) {
-        updateData.bloodGroup = updateData.bloodGroup.toUpperCase();
-      }
-
-      if ("donationDate" in updateData) {
-        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(
-          updateData.donationDate
-        );
-
-        if (!match) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid donation date",
-          });
-        }
-
-        const year = Number(match[1]);
-        const month = Number(match[2]);
-        const day = Number(match[3]);
-
-        const date = new Date(Date.UTC(year, month - 1, day));
-
-        if (
-          date.getUTCFullYear() !== year ||
-          date.getUTCMonth() !== month - 1 ||
-          date.getUTCDate() !== day
-        ) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid donation date",
-          });
-        }
       }
 
       if (
         "donationTime" in updateData &&
-        !/^([01]\d|2[0-3]):[0-5]\d$/.test(updateData.donationTime)
+        !isValidDonationTime(updateData.donationTime)
       ) {
         return res.status(400).json({
           success: false,
@@ -804,7 +800,8 @@ app.patch(
 
         return res.status(400).json({
           success: false,
-          message: "Only inprogress requests can be marked as done or canceled",
+          message:
+            "Only inprogress requests can be marked as done or canceled",
         });
       }
 
@@ -956,24 +953,23 @@ app.get(
 
       const {
         search = "",
-        role = "",
-        status = "",
-        page = 1,
-        limit = 10,
+        role = "all",
+        status = "all",
+        page = "1",
+        limit = "10",
       } = req.query;
 
-      const allowedRoles = ["donor", "volunteer", "admin"];
+      const selectedRole = String(role).trim().toLowerCase();
+      const selectedStatus = String(status).trim().toLowerCase();
 
-      if (role && !allowedRoles.includes(role)) {
+      if (!["all", "donor", "volunteer", "admin"].includes(selectedRole)) {
         return res.status(400).json({
           success: false,
           message: "Invalid user role",
         });
       }
 
-      const allowedStatuses = ["active", "blocked"];
-
-      if (status && !allowedStatuses.includes(status)) {
+      if (!["all", "active", "blocked"].includes(selectedStatus)) {
         return res.status(400).json({
           success: false,
           message: "Invalid account status",
@@ -989,17 +985,17 @@ app.get(
 
       const currentPage = Math.max(
         1,
-        Number.parseInt(page, 10) || 1
+        Number.parseInt(String(page), 10) || 1
       );
 
       const pageLimit = Math.min(
         100,
-        Math.max(1, Number.parseInt(limit, 10) || 10)
+        Math.max(1, Number.parseInt(String(limit), 10) || 10)
       );
 
       const conditions = [];
 
-      if (role === "donor") {
+      if (selectedRole === "donor") {
         conditions.push({
           $or: [
             { role: "donor" },
@@ -1008,21 +1004,18 @@ app.get(
             { role: "" },
           ],
         });
-      } else if (role) {
-        conditions.push({ role });
+      } else if (selectedRole !== "all") {
+        conditions.push({ role: selectedRole });
       }
 
-      if (status) conditions.push({ status });
+      if (selectedStatus !== "all") {
+        conditions.push({ status: selectedStatus });
+      }
 
       const cleanSearch = search.trim();
 
       if (cleanSearch) {
-        const escapedSearch = cleanSearch.replace(
-          /[.*+?^${}()|[\]\\]/g,
-          "\\$&"
-        );
-
-        const searchRegex = new RegExp(escapedSearch, "i");
+        const searchRegex = new RegExp(escapeRegex(cleanSearch), "i");
 
         conditions.push({
           $or: [
@@ -1032,9 +1025,8 @@ app.get(
         });
       }
 
-      const query = conditions.length > 0
-        ? { $and: conditions }
-        : {};
+      const query =
+        conditions.length > 0 ? { $and: conditions } : {};
 
       const userProjection = {
         name: 1,
@@ -1095,9 +1087,196 @@ app.get(
 );
 
 // ==========================================
-// ADMIN API 3: GET ALL DONATION REQUESTS
+// ADMIN API 3: CREATE DONATION REQUEST
+// POST /api/admin/donation-requests
+// ==========================================
+app.post(
+  "/api/admin/donation-requests",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      // Get the logged-in admin's information from database.
+      const currentUser = await db.collection("user").findOne(
+        getUserQuery(req.user.id)
+      );
+
+      if (!currentUser) {
+        return res.status(404).json({
+          success: false,
+          message: "Admin account not found",
+        });
+      }
+
+      if (currentUser.status === "blocked") {
+        return res.status(403).json({
+          success: false,
+          message: "Your account is blocked",
+        });
+      }
+
+      const {
+        recipientName,
+        recipientDistrict,
+        recipientUpazila,
+        bloodGroup,
+        donationDate,
+        donationTime,
+        hospitalName,
+        fullAddress,
+        contactNumber,
+        message,
+      } = req.body;
+
+      const requiredFields = {
+        recipientName,
+        recipientDistrict,
+        recipientUpazila,
+        bloodGroup,
+        donationDate,
+        donationTime,
+        hospitalName,
+        fullAddress,
+        contactNumber,
+      };
+
+      for (const [field, value] of Object.entries(requiredFields)) {
+        if (typeof value !== "string" || !value.trim()) {
+          return res.status(400).json({
+            success: false,
+            message: `${field} is required`,
+          });
+        }
+      }
+
+      if (message !== undefined && typeof message !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Message must be a string",
+        });
+      }
+
+      const cleanData = {
+        recipientName: recipientName.trim(),
+        recipientDistrict: recipientDistrict.trim(),
+        recipientUpazila: recipientUpazila.trim(),
+        bloodGroup: bloodGroup.trim().toUpperCase(),
+        donationDate: donationDate.trim(),
+        donationTime: donationTime.trim(),
+        hospitalName: hospitalName.trim(),
+        fullAddress: fullAddress.trim(),
+        contactNumber: contactNumber.trim(),
+        requestMessage:
+          typeof message === "string" ? message.trim() : "",
+      };
+
+      if (cleanData.recipientName.length > 100) {
+        return res.status(400).json({
+          success: false,
+          message: "Recipient name cannot exceed 100 characters",
+        });
+      }
+
+      if (cleanData.hospitalName.length > 150) {
+        return res.status(400).json({
+          success: false,
+          message: "Hospital name cannot exceed 150 characters",
+        });
+      }
+
+      if (cleanData.fullAddress.length > 250) {
+        return res.status(400).json({
+          success: false,
+          message: "Full address cannot exceed 250 characters",
+        });
+      }
+
+      if (cleanData.contactNumber.length > 30) {
+        return res.status(400).json({
+          success: false,
+          message: "Contact number cannot exceed 30 characters",
+        });
+      }
+
+      if (cleanData.requestMessage.length > 1000) {
+        return res.status(400).json({
+          success: false,
+          message: "Message cannot exceed 1000 characters",
+        });
+      }
+
+      if (!allowedBloodGroups.includes(cleanData.bloodGroup)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid blood group",
+        });
+      }
+
+      if (!isValidDonationDate(cleanData.donationDate)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation date",
+        });
+      }
+
+      if (!isValidDonationTime(cleanData.donationTime)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation time",
+        });
+      }
+
+      // Requester information comes from the logged-in admin.
+      // Patient information comes from the submitted form.
+      if (!currentUser.name || !currentUser.email) {
+        return res.status(400).json({
+          success: false,
+          message: "Admin profile information is incomplete",
+        });
+      }
+
+      const newRequest = {
+        requesterId: String(currentUser._id),
+        requesterName: currentUser.name,
+        requesterEmail: currentUser.email,
+        requesterPhone: currentUser.phone || "",
+
+        ...cleanData,
+
+        status: "pending",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      };
+
+      const result = await db
+        .collection("donationRequests")
+        .insertOne(newRequest);
+
+      const savedRequest = await db
+        .collection("donationRequests")
+        .findOne({ _id: result.insertedId });
+
+      return res.status(201).json({
+        success: true,
+        message: "Donation request created successfully",
+        data: savedRequest,
+      });
+    } catch (error) {
+      console.error("Admin Create Donation Request Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to create donation request",
+      });
+    }
+  }
+);
+
+// ==========================================
+// ADMIN API 4: GET ALL DONATION REQUESTS
 // GET /api/admin/donation-requests
-// ADMIN ONLY
 // ==========================================
 app.get(
   "/api/admin/donation-requests",
@@ -1116,28 +1295,24 @@ app.get(
         limit = 10,
       } = req.query;
 
-      const allowedStatuses = [
-        "pending",
-        "inprogress",
-        "done",
-        "canceled",
-      ];
-
-      const allowedBloodGroups = [
-        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-",
-      ];
-
-      if (status && !allowedStatuses.includes(status)) {
+      if (status && !allowedDonationStatuses.includes(status)) {
         return res.status(400).json({
           success: false,
           message: "Invalid donation request status",
         });
       }
 
-      const normalizedBloodGroup = bloodGroup.toUpperCase();
+      if (typeof bloodGroup !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid blood group",
+        });
+      }
+
+      const normalizedBloodGroup = bloodGroup.trim().toUpperCase();
 
       if (
-        bloodGroup &&
+        normalizedBloodGroup &&
         !allowedBloodGroups.includes(normalizedBloodGroup)
       ) {
         return res.status(400).json({
@@ -1155,19 +1330,17 @@ app.get(
 
       const currentPage = Math.max(
         1,
-        Number.parseInt(page, 10) || 1
+        Number.parseInt(String(page), 10) || 1
       );
 
       const pageLimit = Math.min(
         100,
-        Math.max(1, Number.parseInt(limit, 10) || 10)
+        Math.max(1, Number.parseInt(String(limit), 10) || 10)
       );
 
       const conditions = [];
 
-      if (status) {
-        conditions.push({ status });
-      }
+      if (status) conditions.push({ status });
 
       if (normalizedBloodGroup) {
         conditions.push({ bloodGroup: normalizedBloodGroup });
@@ -1176,12 +1349,7 @@ app.get(
       const cleanSearch = search.trim();
 
       if (cleanSearch) {
-        const escapedSearch = cleanSearch.replace(
-          /[.*+?^${}()|[\]\\]/g,
-          "\\$&"
-        );
-
-        const searchRegex = new RegExp(escapedSearch, "i");
+        const searchRegex = new RegExp(escapeRegex(cleanSearch), "i");
 
         conditions.push({
           $or: [
@@ -1196,9 +1364,8 @@ app.get(
         });
       }
 
-      const query = conditions.length > 0
-        ? { $and: conditions }
-        : {};
+      const query =
+        conditions.length > 0 ? { $and: conditions } : {};
 
       const total = await collection.countDocuments(query);
 
@@ -1232,9 +1399,8 @@ app.get(
 );
 
 // ==========================================
-// ADMIN API 4: UPDATE ANY DONATION REQUEST
+// ADMIN API 5: UPDATE ANY DONATION REQUEST
 // PATCH /api/admin/donation-requests/:id
-// ADMIN ONLY
 // ==========================================
 app.patch(
   "/api/admin/donation-requests/:id",
@@ -1260,6 +1426,7 @@ app.patch(
         "bloodGroup",
         "donationDate",
         "donationTime",
+        "contactNumber",
         "requestMessage",
       ];
 
@@ -1336,6 +1503,16 @@ app.patch(
       }
 
       if (
+        "contactNumber" in updateData &&
+        updateData.contactNumber.length > 30
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Contact number cannot exceed 30 characters",
+        });
+      }
+
+      if (
         "requestMessage" in updateData &&
         updateData.requestMessage.length > 1000
       ) {
@@ -1344,10 +1521,6 @@ app.patch(
           message: "Request message cannot exceed 1000 characters",
         });
       }
-
-      const allowedBloodGroups = [
-        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-",
-      ];
 
       if ("bloodGroup" in updateData) {
         updateData.bloodGroup = updateData.bloodGroup.toUpperCase();
@@ -1360,39 +1533,19 @@ app.patch(
         }
       }
 
-      if ("donationDate" in updateData) {
-        const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(
-          updateData.donationDate
-        );
-
-        if (!dateMatch) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid donation date",
-          });
-        }
-
-        const year = Number(dateMatch[1]);
-        const month = Number(dateMatch[2]);
-        const day = Number(dateMatch[3]);
-
-        const parsedDate = new Date(Date.UTC(year, month - 1, day));
-
-        if (
-          parsedDate.getUTCFullYear() !== year ||
-          parsedDate.getUTCMonth() !== month - 1 ||
-          parsedDate.getUTCDate() !== day
-        ) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid donation date",
-          });
-        }
+      if (
+        "donationDate" in updateData &&
+        !isValidDonationDate(updateData.donationDate)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation date",
+        });
       }
 
       if (
         "donationTime" in updateData &&
-        !/^([01]\d|2[0-3]):[0-5]\d$/.test(updateData.donationTime)
+        !isValidDonationTime(updateData.donationTime)
       ) {
         return res.status(400).json({
           success: false,
@@ -1440,64 +1593,58 @@ app.patch(
   }
 );
 
+// ==========================================
+// ADMIN API 6: DELETE ANY DONATION REQUEST
+// DELETE /api/admin/donation-requests/:id
+// ==========================================
+app.delete(
+  "/api/admin/donation-requests/:id",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
 
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request ID",
+        });
+      }
 
+      const db = getDB();
+      const collection = db.collection("donationRequests");
 
- // ==========================================
- // ADMIN API 5: DELETE ANY DONATION REQUEST
- // DELETE /api/admin/donation-requests/:id
- // ADMIN ONLY
- // ==========================================
- app.delete(
-   "/api/admin/donation-requests/:id",
-   verifyAuth,
-   authorizeRole("admin"),
-   async (req, res) => {
-     try {
-       const { id } = req.params;
+      const result = await collection.deleteOne({
+        _id: new ObjectId(id),
+      });
 
-       if (!ObjectId.isValid(id)) {
-         return res.status(400).json({
-           success: false,
-           message: "Invalid donation request ID",
-         });
-       }
+      if (result.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Donation request not found",
+        });
+      }
 
-       const db = getDB();
-       const collection = db.collection("donationRequests");
+      return res.status(200).json({
+        success: true,
+        message: "Donation request deleted successfully by admin",
+      });
+    } catch (error) {
+      console.error("Admin Delete Donation Request Error:", error);
 
-       const result = await collection.deleteOne({
-         _id: new ObjectId(id),
-       });
-
-       if (result.deletedCount === 0) {
-         return res.status(404).json({
-           success: false,
-           message: "Donation request not found",
-         });
-       }
-
-       return res.status(200).json({
-         success: true,
-         message: "Donation request deleted successfully by admin",
-       });
-     } catch (error) {
-       console.error("Admin Delete Donation Request Error:", error);
-
-       return res.status(500).json({
-         success: false,
-         message: "Failed to delete donation request",
-       });
-     }
-   }
- );
-
-
+      return res.status(500).json({
+        success: false,
+        message: "Failed to delete donation request",
+      });
+    }
+  }
+);
 
 // ==========================================
-// ADMIN API 6: UPDATE ANY DONATION REQUEST STATUS
+// ADMIN API 7: UPDATE ANY DONATION REQUEST STATUS
+// PATCH /api/admin/donation-requests/:id/status
 // ==========================================
-
 app.patch(
   "/api/admin/donation-requests/:id/status",
   verifyAuth,
@@ -1507,32 +1654,25 @@ app.patch(
       const { id } = req.params;
       const { status } = req.body;
 
-      // Validate MongoDB ObjectId
       if (!ObjectId.isValid(id)) {
-        return res.status(400).send({
+        return res.status(400).json({
           success: false,
           message: "Invalid donation request ID",
         });
       }
 
-      // Allowed statuses
-      const allowedStatuses = [
-        "pending",
-        "inprogress",
-        "done",
-        "canceled",
-      ];
-
-      if (!status || !allowedStatuses.includes(status)) {
-        return res.status(400).send({
+      if (!allowedDonationStatuses.includes(status)) {
+        return res.status(400).json({
           success: false,
-          message: "Invalid status. Allowed: pending, inprogress, done, canceled",
+          message:
+            "Invalid status. Allowed: pending, inprogress, done, canceled",
         });
       }
 
-      const donationRequestsCollection = db.collection("donationRequests");
+      const db = getDB();
+      const collection = db.collection("donationRequests");
 
-      const result = await donationRequestsCollection.updateOne(
+      const result = await collection.updateOne(
         { _id: new ObjectId(id) },
         {
           $set: {
@@ -1543,17 +1683,17 @@ app.patch(
       );
 
       if (result.matchedCount === 0) {
-        return res.status(404).send({
+        return res.status(404).json({
           success: false,
           message: "Donation request not found",
         });
       }
 
-      const updatedRequest = await donationRequestsCollection.findOne({
+      const updatedRequest = await collection.findOne({
         _id: new ObjectId(id),
       });
 
-      return res.status(200).send({
+      return res.status(200).json({
         success: true,
         message: "Donation request status updated successfully",
         data: updatedRequest,
@@ -1561,7 +1701,7 @@ app.patch(
     } catch (error) {
       console.error("Admin Update Donation Request Status Error:", error);
 
-      return res.status(500).send({
+      return res.status(500).json({
         success: false,
         message: "Failed to update donation request status",
       });
@@ -1569,12 +1709,10 @@ app.patch(
   }
 );
 
-
-
- // ==========================================
- // ADMIN API 8: UPDATE USER ROLE
- // ==========================================
-
+// ==========================================
+// ADMIN API 8: UPDATE USER ROLE
+// PATCH /api/admin/users/:id/role
+// ==========================================
 app.patch(
   "/api/admin/users/:id/role",
   verifyAuth,
@@ -1584,67 +1722,75 @@ app.patch(
       const { id } = req.params;
       const { role } = req.body;
 
-      // Validate MongoDB ObjectId
       if (!ObjectId.isValid(id)) {
-        return res.status(400).send({
+        return res.status(400).json({
           success: false,
           message: "Invalid user ID",
         });
       }
 
-      // Allowed role changes
-      const allowedRoles = ["volunteer", "admin"];
+      const allowedRoles = ["donor", "volunteer", "admin"];
 
       if (!allowedRoles.includes(role)) {
-        return res.status(400).send({
+        return res.status(400).json({
           success: false,
-          message: "Invalid role. Allowed roles: volunteer, admin",
+          message: "Invalid role. Allowed roles: donor, volunteer, admin",
         });
       }
 
-      // Prevent changing own role
-      if (id === req.user.id) {
-        return res.status(400).send({
+      if (String(id) === String(req.user.id)) {
+        return res.status(400).json({
           success: false,
           message: "You cannot change your own role",
         });
       }
 
+      const db = getDB();
       const usersCollection = db.collection("user");
 
-      const user = await usersCollection.findOne({
-        _id: new ObjectId(id),
-      });
+      const user = await usersCollection.findOne(getUserQuery(id));
 
       if (!user) {
-        return res.status(404).send({
+        return res.status(404).json({
           success: false,
           message: "User not found",
         });
       }
 
-      // Existing role (default donor)
       const currentRole = user.role || "donor";
 
-      // Only allow Donor -> Volunteer/Admin
-      // and Volunteer -> Admin
+      if (currentRole === role) {
+        return res.status(200).json({
+          success: true,
+          message: `User is already ${role}`,
+          data: {
+            id: String(user._id),
+            name: user.name || "",
+            email: user.email || "",
+            previousRole: currentRole,
+            role,
+          },
+        });
+      }
+
       const allowedTransitions = {
         donor: ["volunteer", "admin"],
-        volunteer: ["admin"],
+        volunteer: ["donor", "admin"],
+        admin: [],
       };
 
       if (
         !allowedTransitions[currentRole] ||
         !allowedTransitions[currentRole].includes(role)
       ) {
-        return res.status(400).send({
+        return res.status(400).json({
           success: false,
           message: `Cannot change role from ${currentRole} to ${role}`,
         });
       }
 
       const result = await usersCollection.updateOne(
-        { _id: new ObjectId(id) },
+        getUserQuery(id),
         {
           $set: {
             role,
@@ -1653,20 +1799,20 @@ app.patch(
         }
       );
 
-      if (result.modifiedCount === 0) {
-        return res.status(400).send({
+      if (result.matchedCount === 0) {
+        return res.status(404).json({
           success: false,
-          message: "User role was not updated",
+          message: "User not found",
         });
       }
 
-      return res.status(200).send({
+      return res.status(200).json({
         success: true,
         message: `User role updated from ${currentRole} to ${role} successfully`,
         data: {
-          id: id,
-          name: user.name,
-          email: user.email,
+          id: String(user._id),
+          name: user.name || "",
+          email: user.email || "",
           previousRole: currentRole,
           role,
         },
@@ -1674,7 +1820,7 @@ app.patch(
     } catch (error) {
       console.error("Admin Update User Role Error:", error);
 
-      return res.status(500).send({
+      return res.status(500).json({
         success: false,
         message: "Failed to update user role",
       });
@@ -1682,12 +1828,10 @@ app.patch(
   }
 );
 
-
-
- // ==========================================
-// ADMIN API 9: BLOCK / UNBLOCK USER
 // ==========================================
-
+// ADMIN API 9: BLOCK / UNBLOCK USER
+// PATCH /api/admin/users/:id/status
+// ==========================================
 app.patch(
   "/api/admin/users/:id/status",
   verifyAuth,
@@ -1697,40 +1841,36 @@ app.patch(
       const { id } = req.params;
       const { status } = req.body;
 
-      // Validate MongoDB ObjectId
       if (!ObjectId.isValid(id)) {
-        return res.status(400).send({
+        return res.status(400).json({
           success: false,
           message: "Invalid user ID",
         });
       }
 
-      // Validate status
       const allowedStatuses = ["active", "blocked"];
 
       if (!allowedStatuses.includes(status)) {
-        return res.status(400).send({
+        return res.status(400).json({
           success: false,
           message: "Invalid status. Allowed: active, blocked",
         });
       }
 
-      // Prevent blocking or changing own status
-      if (id === req.user.id) {
-        return res.status(400).send({
+      if (String(id) === String(req.user.id)) {
+        return res.status(400).json({
           success: false,
           message: "You cannot change your own account status",
         });
       }
 
+      const db = getDB();
       const usersCollection = db.collection("user");
 
-      const user = await usersCollection.findOne({
-        _id: new ObjectId(id),
-      });
+      const user = await usersCollection.findOne(getUserQuery(id));
 
       if (!user) {
-        return res.status(404).send({
+        return res.status(404).json({
           success: false,
           message: "User not found",
         });
@@ -1739,20 +1879,20 @@ app.patch(
       const currentStatus = user.status || "active";
 
       if (currentStatus === status) {
-        return res.status(200).send({
+        return res.status(200).json({
           success: true,
           message: `User is already ${status}`,
           data: {
-            id,
-            name: user.name,
-            email: user.email,
+            id: String(user._id),
+            name: user.name || "",
+            email: user.email || "",
             status: currentStatus,
           },
         });
       }
 
       const result = await usersCollection.updateOne(
-        { _id: new ObjectId(id) },
+        getUserQuery(id),
         {
           $set: {
             status,
@@ -1761,20 +1901,22 @@ app.patch(
         }
       );
 
-      if (result.modifiedCount === 0) {
-        return res.status(400).send({
+      if (result.matchedCount === 0) {
+        return res.status(404).json({
           success: false,
-          message: "User status was not updated",
+          message: "User not found",
         });
       }
 
-      return res.status(200).send({
+      return res.status(200).json({
         success: true,
-        message: `User ${status === "blocked" ? "blocked" : "unblocked"} successfully`,
+        message: `User ${
+          status === "blocked" ? "blocked" : "unblocked"
+        } successfully`,
         data: {
-          id,
-          name: user.name,
-          email: user.email,
+          id: String(user._id),
+          name: user.name || "",
+          email: user.email || "",
           previousStatus: currentStatus,
           status,
         },
@@ -1782,15 +1924,13 @@ app.patch(
     } catch (error) {
       console.error("Admin Block/Unblock User Error:", error);
 
-      return res.status(500).send({
+      return res.status(500).json({
         success: false,
         message: "Failed to update user status",
       });
     }
   }
 );
-
-
 
 // ==========================================
 // CHATBOT API
