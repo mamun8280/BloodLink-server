@@ -1232,6 +1232,215 @@ app.get(
 );
 
 // ==========================================
+// ADMIN API 4: UPDATE ANY DONATION REQUEST
+// PATCH /api/admin/donation-requests/:id
+// ADMIN ONLY
+// ==========================================
+app.patch(
+  "/api/admin/donation-requests/:id",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request ID",
+        });
+      }
+
+      const allowedFields = [
+        "recipientName",
+        "recipientDistrict",
+        "recipientUpazila",
+        "hospitalName",
+        "fullAddress",
+        "bloodGroup",
+        "donationDate",
+        "donationTime",
+        "requestMessage",
+      ];
+
+      const updateData = {};
+
+      for (const field of allowedFields) {
+        if (Object.prototype.hasOwnProperty.call(req.body, field)) {
+          if (typeof req.body[field] !== "string") {
+            return res.status(400).json({
+              success: false,
+              message: `${field} must be a string`,
+            });
+          }
+
+          updateData[field] = req.body[field].trim();
+        }
+      }
+
+      if (Object.keys(updateData).length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "No valid update information provided",
+        });
+      }
+
+      const requiredFields = [
+        "recipientName",
+        "recipientDistrict",
+        "recipientUpazila",
+        "hospitalName",
+        "fullAddress",
+        "bloodGroup",
+        "donationDate",
+        "donationTime",
+      ];
+
+      for (const field of requiredFields) {
+        if (field in updateData && !updateData[field]) {
+          return res.status(400).json({
+            success: false,
+            message: `${field} cannot be empty`,
+          });
+        }
+      }
+
+      if (
+        "recipientName" in updateData &&
+        updateData.recipientName.length > 100
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Recipient name cannot exceed 100 characters",
+        });
+      }
+
+      if (
+        "hospitalName" in updateData &&
+        updateData.hospitalName.length > 150
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Hospital name cannot exceed 150 characters",
+        });
+      }
+
+      if (
+        "fullAddress" in updateData &&
+        updateData.fullAddress.length > 250
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Full address cannot exceed 250 characters",
+        });
+      }
+
+      if (
+        "requestMessage" in updateData &&
+        updateData.requestMessage.length > 1000
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Request message cannot exceed 1000 characters",
+        });
+      }
+
+      const allowedBloodGroups = [
+        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-",
+      ];
+
+      if ("bloodGroup" in updateData) {
+        updateData.bloodGroup = updateData.bloodGroup.toUpperCase();
+
+        if (!allowedBloodGroups.includes(updateData.bloodGroup)) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid blood group",
+          });
+        }
+      }
+
+      if ("donationDate" in updateData) {
+        const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(
+          updateData.donationDate
+        );
+
+        if (!dateMatch) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid donation date",
+          });
+        }
+
+        const year = Number(dateMatch[1]);
+        const month = Number(dateMatch[2]);
+        const day = Number(dateMatch[3]);
+
+        const parsedDate = new Date(Date.UTC(year, month - 1, day));
+
+        if (
+          parsedDate.getUTCFullYear() !== year ||
+          parsedDate.getUTCMonth() !== month - 1 ||
+          parsedDate.getUTCDate() !== day
+        ) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid donation date",
+          });
+        }
+      }
+
+      if (
+        "donationTime" in updateData &&
+        !/^([01]\d|2[0-3]):[0-5]\d$/.test(updateData.donationTime)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation time",
+        });
+      }
+
+      const db = getDB();
+      const collection = db.collection("donationRequests");
+
+      const result = await collection.updateOne(
+        { _id: new ObjectId(id) },
+        {
+          $set: {
+            ...updateData,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.matchedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "Donation request not found",
+        });
+      }
+
+      const updatedRequest = await collection.findOne({
+        _id: new ObjectId(id),
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Donation request updated successfully by admin",
+        data: updatedRequest,
+      });
+    } catch (error) {
+      console.error("Admin Update Donation Request Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update donation request",
+      });
+    }
+  }
+);
+
+// ==========================================
 // CHATBOT API
 // ==========================================
 app.use("/api/chatbot", chatbotRoutes);
