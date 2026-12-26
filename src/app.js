@@ -327,14 +327,7 @@ app.post(
       }
 
       const allowedBloodGroups = [
-        "A+",
-        "A-",
-        "B+",
-        "B-",
-        "AB+",
-        "AB-",
-        "O+",
-        "O-",
+        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-",
       ];
 
       if (!allowedBloodGroups.includes(cleanData.bloodGroup)) {
@@ -344,7 +337,6 @@ app.post(
         });
       }
 
-      // Validate date
       const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(
         cleanData.donationDate
       );
@@ -373,7 +365,6 @@ app.post(
         });
       }
 
-      // Validate time
       if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(cleanData.donationTime)) {
         return res.status(400).json({
           success: false,
@@ -478,15 +469,6 @@ app.get(
         .skip((currentPage - 1) * pageLimit)
         .limit(pageLimit)
         .toArray();
-
-      console.log("My Donation Requests Debug:", {
-        userId: req.user?.id,
-        userObjectId: req.user?._id,
-        email: req.user?.email,
-        totalRequests: total,
-        returnedRequests: requests.length,
-        page: currentPage,
-      });
 
       return res.status(200).json({
         success: true,
@@ -633,14 +615,7 @@ app.patch(
       }
 
       const allowedBloodGroups = [
-        "A+",
-        "A-",
-        "B+",
-        "B-",
-        "AB+",
-        "AB-",
-        "O+",
-        "O-",
+        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-",
       ];
 
       if (
@@ -657,7 +632,6 @@ app.patch(
         updateData.bloodGroup = updateData.bloodGroup.toUpperCase();
       }
 
-      // Validate date
       if ("donationDate" in updateData) {
         const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(
           updateData.donationDate
@@ -688,7 +662,6 @@ app.patch(
         }
       }
 
-      // Validate time
       if (
         "donationTime" in updateData &&
         !/^([01]\d|2[0-3]):[0-5]\d$/.test(updateData.donationTime)
@@ -923,7 +896,6 @@ app.delete(
 // ==========================================
 // ADMIN API 1: DASHBOARD STATISTICS
 // GET /api/admin/dashboard/stats
-// ADMIN ONLY
 // ==========================================
 app.get(
   "/api/admin/dashboard/stats",
@@ -972,7 +944,6 @@ app.get(
 // ==========================================
 // ADMIN API 2: GET ALL USERS
 // GET /api/admin/users
-// ADMIN ONLY
 // ==========================================
 app.get(
   "/api/admin/users",
@@ -1041,9 +1012,7 @@ app.get(
         conditions.push({ role });
       }
 
-      if (status) {
-        conditions.push({ status });
-      }
+      if (status) conditions.push({ status });
 
       const cleanSearch = search.trim();
 
@@ -1067,7 +1036,6 @@ app.get(
         ? { $and: conditions }
         : {};
 
-      // Never return password or authentication-sensitive fields.
       const userProjection = {
         name: 1,
         email: 1,
@@ -1121,6 +1089,143 @@ app.get(
       return res.status(500).json({
         success: false,
         message: "Failed to retrieve users",
+      });
+    }
+  }
+);
+
+// ==========================================
+// ADMIN API 3: GET ALL DONATION REQUESTS
+// GET /api/admin/donation-requests
+// ADMIN ONLY
+// ==========================================
+app.get(
+  "/api/admin/donation-requests",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const collection = db.collection("donationRequests");
+
+      const {
+        search = "",
+        status = "",
+        bloodGroup = "",
+        page = 1,
+        limit = 10,
+      } = req.query;
+
+      const allowedStatuses = [
+        "pending",
+        "inprogress",
+        "done",
+        "canceled",
+      ];
+
+      const allowedBloodGroups = [
+        "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-",
+      ];
+
+      if (status && !allowedStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request status",
+        });
+      }
+
+      const normalizedBloodGroup = bloodGroup.toUpperCase();
+
+      if (
+        bloodGroup &&
+        !allowedBloodGroups.includes(normalizedBloodGroup)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid blood group",
+        });
+      }
+
+      if (typeof search !== "string" || search.length > 100) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid search value",
+        });
+      }
+
+      const currentPage = Math.max(
+        1,
+        Number.parseInt(page, 10) || 1
+      );
+
+      const pageLimit = Math.min(
+        100,
+        Math.max(1, Number.parseInt(limit, 10) || 10)
+      );
+
+      const conditions = [];
+
+      if (status) {
+        conditions.push({ status });
+      }
+
+      if (normalizedBloodGroup) {
+        conditions.push({ bloodGroup: normalizedBloodGroup });
+      }
+
+      const cleanSearch = search.trim();
+
+      if (cleanSearch) {
+        const escapedSearch = cleanSearch.replace(
+          /[.*+?^${}()|[\]\\]/g,
+          "\\$&"
+        );
+
+        const searchRegex = new RegExp(escapedSearch, "i");
+
+        conditions.push({
+          $or: [
+            { recipientName: searchRegex },
+            { requesterName: searchRegex },
+            { requesterEmail: searchRegex },
+            { hospitalName: searchRegex },
+            { recipientDistrict: searchRegex },
+            { recipientUpazila: searchRegex },
+            { fullAddress: searchRegex },
+          ],
+        });
+      }
+
+      const query = conditions.length > 0
+        ? { $and: conditions }
+        : {};
+
+      const total = await collection.countDocuments(query);
+
+      const requests = await collection
+        .find(query)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((currentPage - 1) * pageLimit)
+        .limit(pageLimit)
+        .toArray();
+
+      return res.status(200).json({
+        success: true,
+        message: "All donation requests retrieved successfully",
+        data: requests,
+        pagination: {
+          total,
+          page: currentPage,
+          limit: pageLimit,
+          totalPages: Math.ceil(total / pageLimit),
+        },
+      });
+    } catch (error) {
+      console.error("Admin Get All Donation Requests Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve donation requests",
       });
     }
   }
