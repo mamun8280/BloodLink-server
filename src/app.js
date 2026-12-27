@@ -2,6 +2,7 @@
 import express from "express";
 import cors from "cors";
 import { ObjectId } from "mongodb";
+import Stripe from "stripe";
 
 import chatbotRoutes from "./modules/chatbot/chatbot.routes.js";
 import { verifyAuth, authorizeRole } from "./middlewares/verifyAuth.js";
@@ -12,9 +13,12 @@ const app = express();
 // ==========================================
 // CORS CONFIGURATION
 // ==========================================
+
 app.use(
   cors({
-    origin: ["http://localhost:3000"],
+    origin: [
+      process.env.CLIENT_URL || "http://localhost:3000",
+    ],
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
@@ -22,14 +26,137 @@ app.use(
 );
 
 // ==========================================
-// MIDDLEWARE
+// STRIPE HELPER
 // ==========================================
+
+const getStripe = () => {
+  if (!process.env.STRIPE_SECRET_KEY) {
+    throw new Error("STRIPE_SECRET_KEY is missing from .env");
+  }
+
+  return new Stripe(process.env.STRIPE_SECRET_KEY);
+};
+
+// ==========================================
+// STRIPE WEBHOOK
+// IMPORTANT: Must be BEFORE express.json()
+// POST /api/funding/webhook
+// ==========================================
+
+app.post(
+  "/api/funding/webhook",
+  express.raw({ type: "application/json" }),
+  async (req, res) => {
+    try {
+      if (!process.env.STRIPE_WEBHOOK_SECRET) {
+        throw new Error("STRIPE_WEBHOOK_SECRET is missing from .env");
+      }
+
+      const signature = req.headers["stripe-signature"];
+
+      if (!signature) {
+        return res.status(400).json({
+          success: false,
+          message: "Stripe signature is missing",
+        });
+      }
+
+      const stripe = getStripe();
+
+      const event = stripe.webhooks.constructEvent(
+        req.body,
+        signature,
+        process.env.STRIPE_WEBHOOK_SECRET
+      );
+
+      const db = getDB();
+      const fundings = db.collection("fundings");
+
+      // Successful payment
+      if (
+        event.type === "checkout.session.completed" ||
+        event.type === "checkout.session.async_payment_succeeded"
+      ) {
+        const session = event.data.object;
+
+        if (session.payment_status === "paid") {
+          const result = await fundings.updateOne(
+            {
+              stripeSessionId: session.id,
+            },
+            {
+              $set: {
+                paymentStatus: "successful",
+                paymentIntentId:
+                  typeof session.payment_intent === "string"
+                    ? session.payment_intent
+                    : session.payment_intent?.id || "",
+                updatedAt: new Date(),
+              },
+            }
+          );
+
+          if (result.matchedCount === 0) {
+            console.error(
+              "Funding record not found for session:",
+              session.id
+            );
+
+            // Stripe will retry this event.
+            return res.status(500).json({
+              success: false,
+              message: "Funding record not found",
+            });
+          }
+        }
+      }
+
+      // Failed or expired payment
+      if (
+        event.type === "checkout.session.expired" ||
+        event.type === "checkout.session.async_payment_failed"
+      ) {
+        const session = event.data.object;
+
+        await fundings.updateOne(
+          {
+            stripeSessionId: session.id,
+            paymentStatus: "pending",
+          },
+          {
+            $set: {
+              paymentStatus: "failed",
+              updatedAt: new Date(),
+            },
+          }
+        );
+      }
+
+      return res.status(200).json({
+        received: true,
+      });
+    } catch (error) {
+      console.error("Stripe Webhook Error:", error.message);
+
+      return res.status(400).json({
+        success: false,
+        message: "Stripe webhook verification failed",
+      });
+    }
+  }
+);
+
+// ==========================================
+// NORMAL MIDDLEWARE
+// ==========================================
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // ==========================================
 // REUSABLE HELPERS
 // ==========================================
+
 const getUserQuery = (userId) => {
   const id = String(userId);
   const queries = [{ _id: id }];
@@ -128,9 +255,14 @@ const allowedDonationStatuses = [
 const escapeRegex = (value) =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const getFundingUser = async (db, userId) =>
+  db.collection("user").findOne(getUserQuery(userId));
+
 // ==========================================
 // HEALTH CHECK API
+// GET /
 // ==========================================
+
 app.get("/", (req, res) => {
   return res.status(200).json({
     success: true,
@@ -140,9 +272,10 @@ app.get("/", (req, res) => {
 });
 
 // ==========================================
-// GET LOGGED-IN USER PROFILE
+// PROFILE API 1: GET PROFILE
 // GET /api/profile
 // ==========================================
+
 app.get("/api/profile", verifyAuth, async (req, res) => {
   try {
     const db = getDB();
@@ -175,9 +308,10 @@ app.get("/api/profile", verifyAuth, async (req, res) => {
 });
 
 // ==========================================
-// UPDATE LOGGED-IN USER PROFILE
+// PROFILE API 2: UPDATE PROFILE
 // POST /api/profile/update
 // ==========================================
+
 app.post("/api/profile/update", verifyAuth, async (req, res) => {
   try {
     const db = getDB();
@@ -213,15 +347,13 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
       });
     }
 
-    const requiredFields = [
+    for (const field of [
       "name",
       "phone",
       "bloodGroup",
       "district",
       "upazila",
-    ];
-
-    for (const field of requiredFields) {
+    ]) {
       if (field in updateData && !updateData[field]) {
         return res.status(400).json({
           success: false,
@@ -268,9 +400,10 @@ app.post("/api/profile/update", verifyAuth, async (req, res) => {
 });
 
 // ==========================================
-// API 0: CREATE DONATION REQUEST
+// DONOR API 1: CREATE DONATION REQUEST
 // POST /api/donation-requests
 // ==========================================
+
 app.post(
   "/api/donation-requests",
   verifyAuth,
@@ -293,8 +426,7 @@ app.post(
       if (currentUser.status === "blocked") {
         return res.status(403).json({
           success: false,
-          message:
-            "Your account is blocked. You cannot create donation requests.",
+          message: "Your account is blocked. You cannot create donation requests.",
         });
       }
 
@@ -448,9 +580,10 @@ app.post(
 );
 
 // ==========================================
-// API 1: GET MY DONATION REQUESTS
+// DONOR API 2: GET MY DONATION REQUESTS
 // GET /api/donation-requests/my
 // ==========================================
+
 app.get(
   "/api/donation-requests/my",
   verifyAuth,
@@ -469,12 +602,12 @@ app.get(
 
       const currentPage = Math.max(
         1,
-        Number.parseInt(page, 10) || 1
+        Number.parseInt(String(page), 10) || 1
       );
 
       const pageLimit = Math.min(
         100,
-        Math.max(1, Number.parseInt(limit, 10) || 10)
+        Math.max(1, Number.parseInt(String(limit), 10) || 10)
       );
 
       const ownerQuery = getRequesterQuery(req.user);
@@ -516,9 +649,10 @@ app.get(
 );
 
 // ==========================================
-// API 2: GET SINGLE DONATION REQUEST
+// DONOR API 3: GET SINGLE DONATION REQUEST
 // GET /api/donation-requests/:id
 // ==========================================
+
 app.get(
   "/api/donation-requests/:id",
   verifyAuth,
@@ -565,9 +699,10 @@ app.get(
 );
 
 // ==========================================
-// API 3: UPDATE DONATION REQUEST
+// DONOR API 4: UPDATE DONATION REQUEST
 // PATCH /api/donation-requests/:id
 // ==========================================
+
 app.patch(
   "/api/donation-requests/:id",
   verifyAuth,
@@ -738,9 +873,10 @@ app.patch(
 );
 
 // ==========================================
-// API 4: UPDATE DONATION REQUEST STATUS
+// DONOR API 5: UPDATE DONATION REQUEST STATUS
 // PATCH /api/donation-requests/:id/status
 // ==========================================
+
 app.patch(
   "/api/donation-requests/:id/status",
   verifyAuth,
@@ -757,9 +893,7 @@ app.patch(
         });
       }
 
-      const allowedStatuses = ["done", "canceled"];
-
-      if (!allowedStatuses.includes(status)) {
+      if (!["done", "canceled"].includes(status)) {
         return res.status(400).json({
           success: false,
           message: "Status must be either done or canceled",
@@ -800,8 +934,7 @@ app.patch(
 
         return res.status(400).json({
           success: false,
-          message:
-            "Only inprogress requests can be marked as done or canceled",
+          message: "Only inprogress requests can be marked as done or canceled",
         });
       }
 
@@ -827,9 +960,10 @@ app.patch(
 );
 
 // ==========================================
-// API 5: DELETE DONATION REQUEST
+// DONOR API 6: DELETE DONATION REQUEST
 // DELETE /api/donation-requests/:id
 // ==========================================
+
 app.delete(
   "/api/donation-requests/:id",
   verifyAuth,
@@ -894,6 +1028,7 @@ app.delete(
 // ADMIN API 1: DASHBOARD STATISTICS
 // GET /api/admin/dashboard/stats
 // ==========================================
+
 app.get(
   "/api/admin/dashboard/stats",
   verifyAuth,
@@ -904,6 +1039,7 @@ app.get(
 
       const usersCollection = db.collection("user");
       const donationCollection = db.collection("donationRequests");
+      const fundingCollection = db.collection("fundings");
 
       const donorQuery = {
         $or: [
@@ -914,9 +1050,22 @@ app.get(
         ],
       };
 
-      const [totalDonors, totalDonationRequests] = await Promise.all([
+      const [
+        totalDonors,
+        totalDonationRequests,
+        fundingResult,
+      ] = await Promise.all([
         usersCollection.countDocuments(donorQuery),
         donationCollection.countDocuments({}),
+        fundingCollection.aggregate([
+          { $match: { paymentStatus: "successful" } },
+          {
+            $group: {
+              _id: null,
+              total: { $sum: "$amount" },
+            },
+          },
+        ]).toArray(),
       ]);
 
       return res.status(200).json({
@@ -925,6 +1074,7 @@ app.get(
         data: {
           totalDonors,
           totalDonationRequests,
+          totalFunding: fundingResult[0]?.total || 0,
         },
       });
     } catch (error) {
@@ -938,11 +1088,11 @@ app.get(
   }
 );
 
+// ==========================================
+// VOLUNTEER API 1: DASHBOARD STATISTICS
+// GET /api/volunteer/dashboard/stats
+// ==========================================
 
- // ==========================================
- // VOLUNTEER API 1: DASHBOARD STATISTICS
- // GET /api/volunteer/dashboard/stats
- // ==========================================
 app.get(
   "/api/volunteer/dashboard/stats",
   verifyAuth,
@@ -953,6 +1103,7 @@ app.get(
 
       const usersCollection = db.collection("user");
       const donationCollection = db.collection("donationRequests");
+      const fundingCollection = db.collection("fundings");
 
       const donorQuery = {
         $or: [
@@ -963,9 +1114,22 @@ app.get(
         ],
       };
 
-      const [totalDonors, totalDonationRequests] = await Promise.all([
+      const [
+        totalDonors,
+        totalDonationRequests,
+        fundingResult,
+      ] = await Promise.all([
         usersCollection.countDocuments(donorQuery),
         donationCollection.countDocuments({}),
+        fundingCollection.aggregate([
+          { $match: { paymentStatus: "successful" } },
+          {
+            $group: {
+              _id: null,
+              total: { $sum: "$amount" },
+            },
+          },
+        ]).toArray(),
       ]);
 
       return res.status(200).json({
@@ -974,6 +1138,7 @@ app.get(
         data: {
           totalDonors,
           totalDonationRequests,
+          totalFunding: fundingResult[0]?.total || 0,
         },
       });
     } catch (error) {
@@ -987,13 +1152,11 @@ app.get(
   }
 );
 
-
-
-
 // ==========================================
 // VOLUNTEER API 2: GET ALL DONATION REQUESTS
 // GET /api/volunteer/donation-requests
 // ==========================================
+
 app.get(
   "/api/volunteer/donation-requests",
   verifyAuth,
@@ -1059,9 +1222,7 @@ app.get(
 
       const conditions = [];
 
-      if (status) {
-        conditions.push({ status });
-      }
+      if (status) conditions.push({ status });
 
       if (normalizedBloodGroup) {
         conditions.push({ bloodGroup: normalizedBloodGroup });
@@ -1119,12 +1280,11 @@ app.get(
   }
 );
 
-
-
 // ==========================================
 // VOLUNTEER API 3: UPDATE DONATION STATUS
 // PATCH /api/volunteer/donation-requests/:id/status
 // ==========================================
+
 app.patch(
   "/api/volunteer/donation-requests/:id/status",
   verifyAuth,
@@ -1152,7 +1312,6 @@ app.patch(
       const collection = db.collection("donationRequests");
       const requestId = new ObjectId(id);
 
-      // Find the existing donation request
       const existingRequest = await collection.findOne({
         _id: requestId,
       });
@@ -1164,7 +1323,6 @@ app.patch(
         });
       }
 
-      // Only allow pending -> inprogress
       if (
         status === "inprogress" &&
         existingRequest.status !== "pending"
@@ -1175,7 +1333,6 @@ app.patch(
         });
       }
 
-      // Only allow inprogress -> done
       if (
         status === "done" &&
         existingRequest.status !== "inprogress"
@@ -1226,14 +1383,11 @@ app.patch(
   }
 );
 
-
-
-
-
 // ==========================================
 // ADMIN API 2: GET ALL USERS
 // GET /api/admin/users
 // ==========================================
+
 app.get(
   "/api/admin/users",
   verifyAuth,
@@ -1382,6 +1536,7 @@ app.get(
 // ADMIN API 3: CREATE DONATION REQUEST
 // POST /api/admin/donation-requests
 // ==========================================
+
 app.post(
   "/api/admin/donation-requests",
   verifyAuth,
@@ -1390,7 +1545,6 @@ app.post(
     try {
       const db = getDB();
 
-      // Get the logged-in admin's information from database.
       const currentUser = await db.collection("user").findOne(
         getUserQuery(req.user.id)
       );
@@ -1464,38 +1618,16 @@ app.post(
           typeof message === "string" ? message.trim() : "",
       };
 
-      if (cleanData.recipientName.length > 100) {
+      if (
+        cleanData.recipientName.length > 100 ||
+        cleanData.hospitalName.length > 150 ||
+        cleanData.fullAddress.length > 250 ||
+        cleanData.contactNumber.length > 30 ||
+        cleanData.requestMessage.length > 1000
+      ) {
         return res.status(400).json({
           success: false,
-          message: "Recipient name cannot exceed 100 characters",
-        });
-      }
-
-      if (cleanData.hospitalName.length > 150) {
-        return res.status(400).json({
-          success: false,
-          message: "Hospital name cannot exceed 150 characters",
-        });
-      }
-
-      if (cleanData.fullAddress.length > 250) {
-        return res.status(400).json({
-          success: false,
-          message: "Full address cannot exceed 250 characters",
-        });
-      }
-
-      if (cleanData.contactNumber.length > 30) {
-        return res.status(400).json({
-          success: false,
-          message: "Contact number cannot exceed 30 characters",
-        });
-      }
-
-      if (cleanData.requestMessage.length > 1000) {
-        return res.status(400).json({
-          success: false,
-          message: "Message cannot exceed 1000 characters",
+          message: "One or more fields exceed the allowed length",
         });
       }
 
@@ -1520,8 +1652,6 @@ app.post(
         });
       }
 
-      // Requester information comes from the logged-in admin.
-      // Patient information comes from the submitted form.
       if (!currentUser.name || !currentUser.email) {
         return res.status(400).json({
           success: false,
@@ -1534,9 +1664,7 @@ app.post(
         requesterName: currentUser.name,
         requesterEmail: currentUser.email,
         requesterPhone: currentUser.phone || "",
-
         ...cleanData,
-
         status: "pending",
         createdAt: new Date(),
         updatedAt: new Date(),
@@ -1570,6 +1698,7 @@ app.post(
 // ADMIN API 4: GET ALL DONATION REQUESTS
 // GET /api/admin/donation-requests
 // ==========================================
+
 app.get(
   "/api/admin/donation-requests",
   verifyAuth,
@@ -1694,6 +1823,7 @@ app.get(
 // ADMIN API 5: UPDATE ANY DONATION REQUEST
 // PATCH /api/admin/donation-requests/:id
 // ==========================================
+
 app.patch(
   "/api/admin/donation-requests/:id",
   verifyAuth,
@@ -1764,56 +1894,6 @@ app.patch(
         }
       }
 
-      if (
-        "recipientName" in updateData &&
-        updateData.recipientName.length > 100
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Recipient name cannot exceed 100 characters",
-        });
-      }
-
-      if (
-        "hospitalName" in updateData &&
-        updateData.hospitalName.length > 150
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Hospital name cannot exceed 150 characters",
-        });
-      }
-
-      if (
-        "fullAddress" in updateData &&
-        updateData.fullAddress.length > 250
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Full address cannot exceed 250 characters",
-        });
-      }
-
-      if (
-        "contactNumber" in updateData &&
-        updateData.contactNumber.length > 30
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Contact number cannot exceed 30 characters",
-        });
-      }
-
-      if (
-        "requestMessage" in updateData &&
-        updateData.requestMessage.length > 1000
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "Request message cannot exceed 1000 characters",
-        });
-      }
-
       if ("bloodGroup" in updateData) {
         updateData.bloodGroup = updateData.bloodGroup.toUpperCase();
 
@@ -1843,6 +1923,23 @@ app.patch(
           success: false,
           message: "Invalid donation time",
         });
+      }
+
+      const lengthLimits = {
+        recipientName: 100,
+        hospitalName: 150,
+        fullAddress: 250,
+        contactNumber: 30,
+        requestMessage: 1000,
+      };
+
+      for (const [field, max] of Object.entries(lengthLimits)) {
+        if (field in updateData && updateData[field].length > max) {
+          return res.status(400).json({
+            success: false,
+            message: `${field} cannot exceed ${max} characters`,
+          });
+        }
       }
 
       const db = getDB();
@@ -1889,6 +1986,7 @@ app.patch(
 // ADMIN API 6: DELETE ANY DONATION REQUEST
 // DELETE /api/admin/donation-requests/:id
 // ==========================================
+
 app.delete(
   "/api/admin/donation-requests/:id",
   verifyAuth,
@@ -1905,9 +2003,8 @@ app.delete(
       }
 
       const db = getDB();
-      const collection = db.collection("donationRequests");
 
-      const result = await collection.deleteOne({
+      const result = await db.collection("donationRequests").deleteOne({
         _id: new ObjectId(id),
       });
 
@@ -1934,9 +2031,10 @@ app.delete(
 );
 
 // ==========================================
-// ADMIN API 7: UPDATE ANY DONATION REQUEST STATUS
+// ADMIN API 7: UPDATE DONATION REQUEST STATUS
 // PATCH /api/admin/donation-requests/:id/status
 // ==========================================
+
 app.patch(
   "/api/admin/donation-requests/:id/status",
   verifyAuth,
@@ -1956,8 +2054,7 @@ app.patch(
       if (!allowedDonationStatuses.includes(status)) {
         return res.status(400).json({
           success: false,
-          message:
-            "Invalid status. Allowed: pending, inprogress, done, canceled",
+          message: "Invalid status. Allowed: pending, inprogress, done, canceled",
         });
       }
 
@@ -2005,6 +2102,7 @@ app.patch(
 // ADMIN API 8: UPDATE USER ROLE
 // PATCH /api/admin/users/:id/role
 // ==========================================
+
 app.patch(
   "/api/admin/users/:id/role",
   verifyAuth,
@@ -2081,7 +2179,7 @@ app.patch(
         });
       }
 
-      const result = await usersCollection.updateOne(
+      await usersCollection.updateOne(
         getUserQuery(id),
         {
           $set: {
@@ -2090,13 +2188,6 @@ app.patch(
           },
         }
       );
-
-      if (result.matchedCount === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "User not found",
-        });
-      }
 
       return res.status(200).json({
         success: true,
@@ -2124,6 +2215,7 @@ app.patch(
 // ADMIN API 9: BLOCK / UNBLOCK USER
 // PATCH /api/admin/users/:id/status
 // ==========================================
+
 app.patch(
   "/api/admin/users/:id/status",
   verifyAuth,
@@ -2140,9 +2232,7 @@ app.patch(
         });
       }
 
-      const allowedStatuses = ["active", "blocked"];
-
-      if (!allowedStatuses.includes(status)) {
+      if (!["active", "blocked"].includes(status)) {
         return res.status(400).json({
           success: false,
           message: "Invalid status. Allowed: active, blocked",
@@ -2183,7 +2273,7 @@ app.patch(
         });
       }
 
-      const result = await usersCollection.updateOne(
+      await usersCollection.updateOne(
         getUserQuery(id),
         {
           $set: {
@@ -2193,18 +2283,9 @@ app.patch(
         }
       );
 
-      if (result.matchedCount === 0) {
-        return res.status(404).json({
-          success: false,
-          message: "User not found",
-        });
-      }
-
       return res.status(200).json({
         success: true,
-        message: `User ${
-          status === "blocked" ? "blocked" : "unblocked"
-        } successfully`,
+        message: `User ${status === "blocked" ? "blocked" : "unblocked"} successfully`,
         data: {
           id: String(user._id),
           name: user.name || "",
@@ -2225,13 +2306,489 @@ app.patch(
 );
 
 // ==========================================
+// FUNDING API 1: PUBLIC FUNDING SUMMARY
+// GET /api/funding/summary
+// ==========================================
+
+app.get("/api/funding/summary", async (req, res) => {
+  try {
+    const db = getDB();
+
+    const result = await db.collection("fundings").aggregate([
+      {
+        $match: {
+          paymentStatus: "successful",
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalAmount: { $sum: "$amount" },
+          totalContributions: { $sum: 1 },
+        },
+      },
+    ]).toArray();
+
+    const summary = result[0] || {
+      totalAmount: 0,
+      totalContributions: 0,
+    };
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        totalFunding: summary.totalAmount,
+        totalContributions: summary.totalContributions,
+        currency: "BDT",
+      },
+    });
+  } catch (error) {
+    console.error("Funding Summary Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve funding summary",
+    });
+  }
+});
+
+// ==========================================
+// FUNDING API 2: CREATE STRIPE CHECKOUT
+// POST /api/funding/checkout
+// DONOR ONLY
+// ==========================================
+
+app.post(
+  "/api/funding/checkout",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    let fundingId;
+
+    try {
+      const amount = Number(req.body.amount);
+
+      if (
+        !Number.isSafeInteger(amount) ||
+        amount < 100 ||
+        amount > 100000
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Amount must be between 100 and 100000 BDT",
+        });
+      }
+
+      const db = getDB();
+
+      const user = await getFundingUser(db, req.user.id);
+
+      if (!user) {
+        return res.status(404).json({
+          success: false,
+          message: "User account not found",
+        });
+      }
+
+      if (user.status === "blocked") {
+        return res.status(403).json({
+          success: false,
+          message: "Blocked users cannot make contributions",
+        });
+      }
+
+      if (!user.name || !user.email) {
+        return res.status(400).json({
+          success: false,
+          message: "Please complete your profile before contributing",
+        });
+      }
+
+      const stripe = getStripe();
+      const fundings = db.collection("fundings");
+
+      const now = new Date();
+
+      const newFunding = {
+        userId: String(user._id),
+        userName: user.name,
+        userEmail: user.email,
+        amount,
+        currency: "BDT",
+        paymentStatus: "pending",
+        stripeSessionId: "",
+        paymentIntentId: "",
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const insertResult = await fundings.insertOne(newFunding);
+      fundingId = insertResult.insertedId;
+
+      const clientUrl = (
+        process.env.CLIENT_URL || "http://localhost:3000"
+      ).replace(/\/$/, "");
+
+      try {
+        const session = await stripe.checkout.sessions.create({
+          mode: "payment",
+          payment_method_types: ["card"],
+          customer_email: user.email,
+          client_reference_id: String(fundingId),
+
+          metadata: {
+            fundingId: String(fundingId),
+            userId: String(user._id),
+          },
+
+          line_items: [
+            {
+              price_data: {
+                currency: "bdt",
+                product_data: {
+                  name: "BloodLink Donation",
+                  description: "Support BloodLink's mission",
+                },
+                unit_amount: amount * 100,
+              },
+              quantity: 1,
+            },
+          ],
+
+          success_url:
+            `${clientUrl}/dashboard/funding/success?session_id={CHECKOUT_SESSION_ID}`,
+
+          cancel_url:
+            `${clientUrl}/dashboard/funding/cancel`,
+        });
+
+        await fundings.updateOne(
+          { _id: fundingId },
+          {
+            $set: {
+              stripeSessionId: session.id,
+              updatedAt: new Date(),
+            },
+          }
+        );
+
+        return res.status(200).json({
+          success: true,
+          message: "Stripe Checkout created successfully",
+          data: {
+            checkoutUrl: session.url,
+            sessionId: session.id,
+          },
+        });
+      } catch (stripeError) {
+        await fundings.updateOne(
+          { _id: fundingId },
+          {
+            $set: {
+              paymentStatus: "failed",
+              updatedAt: new Date(),
+            },
+          }
+        );
+
+        throw stripeError;
+      }
+    } catch (error) {
+      console.error("Create Funding Checkout Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Unable to create payment session. Please try again.",
+      });
+    }
+  }
+);
+
+// ==========================================
+// FUNDING API 3: MY FUNDING HISTORY
+// GET /api/funding/my
+// DONOR ONLY
+// ==========================================
+
+app.get(
+  "/api/funding/my",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const currentPage = Math.max(
+        1,
+        Number.parseInt(String(req.query.page || "1"), 10) || 1
+      );
+
+      const pageLimit = Math.min(
+        100,
+        Math.max(
+          1,
+          Number.parseInt(String(req.query.limit || "10"), 10) || 10
+        )
+      );
+
+      const query = {
+        userId: String(req.user.id),
+      };
+
+      const collection = db.collection("fundings");
+      const total = await collection.countDocuments(query);
+
+      const records = await collection
+        .find(query)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((currentPage - 1) * pageLimit)
+        .limit(pageLimit)
+        .toArray();
+
+      return res.status(200).json({
+        success: true,
+        message: "Funding history retrieved successfully",
+        data: records,
+        pagination: {
+          total,
+          page: currentPage,
+          limit: pageLimit,
+          totalPages: Math.ceil(total / pageLimit),
+        },
+      });
+    } catch (error) {
+      console.error("My Funding History Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve funding history",
+      });
+    }
+  }
+);
+
+// ==========================================
+// FUNDING API 4: VERIFIED PAYMENT RECEIPT
+// GET /api/funding/receipt/:sessionId
+// DONOR ONLY
+// ==========================================
+
+app.get(
+  "/api/funding/receipt/:sessionId",
+  verifyAuth,
+  authorizeRole("donor"),
+  async (req, res) => {
+    try {
+      const { sessionId } = req.params;
+
+      if (
+        typeof sessionId !== "string" ||
+        !sessionId.startsWith("cs_")
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid Stripe session ID",
+        });
+      }
+
+      const db = getDB();
+      const stripe = getStripe();
+
+      const fundings = db.collection("fundings");
+
+      const funding = await fundings.findOne({
+        stripeSessionId: sessionId,
+        userId: String(req.user.id),
+      });
+
+      if (!funding) {
+        return res.status(404).json({
+          success: false,
+          message: "Funding record not found",
+        });
+      }
+
+      // Verify payment directly with Stripe.
+      const session = await stripe.checkout.sessions.retrieve(sessionId);
+
+      if (
+        session.payment_status !== "paid" ||
+        session.metadata?.fundingId !== String(funding._id) ||
+        session.metadata?.userId !== String(req.user.id)
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: "Payment has not been verified successfully yet",
+        });
+      }
+
+      await fundings.updateOne(
+        {
+          _id: funding._id,
+          userId: String(req.user.id),
+        },
+        {
+          $set: {
+            paymentStatus: "successful",
+            paymentIntentId:
+              typeof session.payment_intent === "string"
+                ? session.payment_intent
+                : session.payment_intent?.id || "",
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      const verifiedFunding = await fundings.findOne({
+        _id: funding._id,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Payment receipt retrieved successfully",
+        data: {
+          id: String(verifiedFunding._id),
+          donorName: verifiedFunding.userName,
+          donorEmail: verifiedFunding.userEmail,
+          amount: verifiedFunding.amount,
+          currency: verifiedFunding.currency,
+          transactionId: verifiedFunding.paymentIntentId,
+          sessionId: verifiedFunding.stripeSessionId,
+          paymentMethod: "Stripe",
+          paymentStatus: "successful",
+          paymentDate: verifiedFunding.updatedAt,
+        },
+      });
+    } catch (error) {
+      console.error("Funding Receipt Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve payment receipt",
+      });
+    }
+  }
+);
+
+// ==========================================
+// FUNDING API 5: ADMIN GET ALL FUNDING RECORDS
+// GET /api/admin/funding
+// ADMIN ONLY
+// ==========================================
+
+app.get(
+  "/api/admin/funding",
+  verifyAuth,
+  authorizeRole("admin"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const collection = db.collection("fundings");
+
+      const {
+        search = "",
+        status = "all",
+        page = "1",
+        limit = "10",
+      } = req.query;
+
+      const selectedStatus = String(status).toLowerCase();
+
+      if (
+        !["all", "pending", "successful", "failed"].includes(
+          selectedStatus
+        )
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid funding payment status",
+        });
+      }
+
+      if (typeof search !== "string" || search.length > 100) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid search value",
+        });
+      }
+
+      const currentPage = Math.max(
+        1,
+        Number.parseInt(String(page), 10) || 1
+      );
+
+      const pageLimit = Math.min(
+        100,
+        Math.max(1, Number.parseInt(String(limit), 10) || 10)
+      );
+
+      const conditions = [];
+
+      if (selectedStatus !== "all") {
+        conditions.push({
+          paymentStatus: selectedStatus,
+        });
+      }
+
+      const cleanSearch = search.trim();
+
+      if (cleanSearch) {
+        const searchRegex = new RegExp(escapeRegex(cleanSearch), "i");
+
+        conditions.push({
+          $or: [
+            { userName: searchRegex },
+            { userEmail: searchRegex },
+            { stripeSessionId: searchRegex },
+            { paymentIntentId: searchRegex },
+          ],
+        });
+      }
+
+      const query =
+        conditions.length > 0 ? { $and: conditions } : {};
+
+      const total = await collection.countDocuments(query);
+
+      const records = await collection
+        .find(query)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((currentPage - 1) * pageLimit)
+        .limit(pageLimit)
+        .toArray();
+
+      return res.status(200).json({
+        success: true,
+        message: "All funding records retrieved successfully",
+        data: records,
+        pagination: {
+          total,
+          page: currentPage,
+          limit: pageLimit,
+          totalPages: Math.ceil(total / pageLimit),
+        },
+      });
+    } catch (error) {
+      console.error("Admin Get Funding Records Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve funding records",
+      });
+    }
+  }
+);
+
+// ==========================================
 // CHATBOT API
 // ==========================================
+
 app.use("/api/chatbot", chatbotRoutes);
 
 // ==========================================
 // 404 HANDLER
 // ==========================================
+
 app.use((req, res) => {
   return res.status(404).json({
     success: false,
