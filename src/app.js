@@ -938,6 +938,57 @@ app.get(
   }
 );
 
+
+ // ==========================================
+ // VOLUNTEER API 1: DASHBOARD STATISTICS
+ // GET /api/volunteer/dashboard/stats
+ // ==========================================
+app.get(
+  "/api/volunteer/dashboard/stats",
+  verifyAuth,
+  authorizeRole("volunteer"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+
+      const usersCollection = db.collection("user");
+      const donationCollection = db.collection("donationRequests");
+
+      const donorQuery = {
+        $or: [
+          { role: "donor" },
+          { role: { $exists: false } },
+          { role: null },
+          { role: "" },
+        ],
+      };
+
+      const [totalDonors, totalDonationRequests] = await Promise.all([
+        usersCollection.countDocuments(donorQuery),
+        donationCollection.countDocuments({}),
+      ]);
+
+      return res.status(200).json({
+        success: true,
+        message: "Volunteer dashboard statistics retrieved successfully",
+        data: {
+          totalDonors,
+          totalDonationRequests,
+        },
+      });
+    } catch (error) {
+      console.error("Volunteer Dashboard Statistics Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve volunteer dashboard statistics",
+      });
+    }
+  }
+);
+
+
+
 // ==========================================
 // ADMIN API 2: GET ALL USERS
 // GET /api/admin/users
