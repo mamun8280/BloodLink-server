@@ -37,6 +37,31 @@ const getStripe = () => {
   return new Stripe(process.env.STRIPE_SECRET_KEY);
 };
 
+
+
+// ==========================================
+// MONGODB CONNECTION MIDDLEWARE
+// ==========================================
+
+app.use(async (req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (error) {
+    console.error("MongoDB Connection Error:", error.message);
+
+    return res.status(500).json({
+      success: false,
+      message: "Database connection failed",
+    });
+  }
+});
+
+
+
+
+
+
 // ==========================================
 // STRIPE WEBHOOK
 // IMPORTANT: Must be BEFORE express.json()
