@@ -1121,6 +1121,114 @@ app.get(
 
 
 
+// ==========================================
+// VOLUNTEER API 3: UPDATE DONATION STATUS
+// PATCH /api/volunteer/donation-requests/:id/status
+// ==========================================
+app.patch(
+  "/api/volunteer/donation-requests/:id/status",
+  verifyAuth,
+  authorizeRole("volunteer"),
+  async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { status } = req.body;
+
+      if (!ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request ID",
+        });
+      }
+
+      if (!["inprogress", "done"].includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "Volunteer can only update status to inprogress or done",
+        });
+      }
+
+      const db = getDB();
+      const collection = db.collection("donationRequests");
+      const requestId = new ObjectId(id);
+
+      // Find the existing donation request
+      const existingRequest = await collection.findOne({
+        _id: requestId,
+      });
+
+      if (!existingRequest) {
+        return res.status(404).json({
+          success: false,
+          message: "Donation request not found",
+        });
+      }
+
+      // Only allow pending -> inprogress
+      if (
+        status === "inprogress" &&
+        existingRequest.status !== "pending"
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Only pending requests can be marked as in progress",
+        });
+      }
+
+      // Only allow inprogress -> done
+      if (
+        status === "done" &&
+        existingRequest.status !== "inprogress"
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Only in-progress requests can be marked as done",
+        });
+      }
+
+      const result = await collection.updateOne(
+        {
+          _id: requestId,
+          status: existingRequest.status,
+        },
+        {
+          $set: {
+            status,
+            updatedAt: new Date(),
+          },
+        }
+      );
+
+      if (result.modifiedCount === 0) {
+        return res.status(409).json({
+          success: false,
+          message: "Donation request status has changed. Please refresh and try again.",
+        });
+      }
+
+      const updatedRequest = await collection.findOne({
+        _id: requestId,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Donation request status updated successfully",
+        data: updatedRequest,
+      });
+    } catch (error) {
+      console.error("Volunteer Update Donation Status Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to update donation request status",
+      });
+    }
+  }
+);
+
+
+
+
 
 // ==========================================
 // ADMIN API 2: GET ALL USERS
