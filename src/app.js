@@ -989,6 +989,139 @@ app.get(
 
 
 
+
+// ==========================================
+// VOLUNTEER API 2: GET ALL DONATION REQUESTS
+// GET /api/volunteer/donation-requests
+// ==========================================
+app.get(
+  "/api/volunteer/donation-requests",
+  verifyAuth,
+  authorizeRole("volunteer"),
+  async (req, res) => {
+    try {
+      const db = getDB();
+      const collection = db.collection("donationRequests");
+
+      const {
+        search = "",
+        status = "",
+        bloodGroup = "",
+        page = 1,
+        limit = 10,
+      } = req.query;
+
+      if (
+        typeof status !== "string" ||
+        (status && !allowedDonationStatuses.includes(status))
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid donation request status",
+        });
+      }
+
+      if (typeof bloodGroup !== "string") {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid blood group",
+        });
+      }
+
+      const normalizedBloodGroup = bloodGroup.trim().toUpperCase();
+
+      if (
+        normalizedBloodGroup &&
+        !allowedBloodGroups.includes(normalizedBloodGroup)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid blood group",
+        });
+      }
+
+      if (typeof search !== "string" || search.length > 100) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid search value",
+        });
+      }
+
+      const currentPage = Math.max(
+        1,
+        Number.parseInt(String(page), 10) || 1
+      );
+
+      const pageLimit = Math.min(
+        100,
+        Math.max(1, Number.parseInt(String(limit), 10) || 10)
+      );
+
+      const conditions = [];
+
+      if (status) {
+        conditions.push({ status });
+      }
+
+      if (normalizedBloodGroup) {
+        conditions.push({ bloodGroup: normalizedBloodGroup });
+      }
+
+      const cleanSearch = search.trim();
+
+      if (cleanSearch) {
+        const searchRegex = new RegExp(escapeRegex(cleanSearch), "i");
+
+        conditions.push({
+          $or: [
+            { recipientName: searchRegex },
+            { requesterName: searchRegex },
+            { requesterEmail: searchRegex },
+            { hospitalName: searchRegex },
+            { recipientDistrict: searchRegex },
+            { recipientUpazila: searchRegex },
+            { fullAddress: searchRegex },
+          ],
+        });
+      }
+
+      const query =
+        conditions.length > 0 ? { $and: conditions } : {};
+
+      const total = await collection.countDocuments(query);
+
+      const requests = await collection
+        .find(query)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip((currentPage - 1) * pageLimit)
+        .limit(pageLimit)
+        .toArray();
+
+      return res.status(200).json({
+        success: true,
+        message: "All donation requests retrieved successfully",
+        data: requests,
+        pagination: {
+          total,
+          page: currentPage,
+          limit: pageLimit,
+          totalPages: Math.ceil(total / pageLimit),
+        },
+      });
+    } catch (error) {
+      console.error("Volunteer Get Donation Requests Error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Failed to retrieve donation requests",
+      });
+    }
+  }
+);
+
+
+
+
 // ==========================================
 // ADMIN API 2: GET ALL USERS
 // GET /api/admin/users
