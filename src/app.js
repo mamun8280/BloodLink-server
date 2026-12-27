@@ -1024,9 +1024,11 @@ app.delete(
   }
 );
 
+
 // ==========================================
-// ADMIN API 1: DASHBOARD STATISTICS
+// ADMIN API 1: COMPLETE DASHBOARD OVERVIEW
 // GET /api/admin/dashboard/stats
+// ADMIN ONLY
 // ==========================================
 
 app.get(
@@ -1041,6 +1043,7 @@ app.get(
       const donationCollection = db.collection("donationRequests");
       const fundingCollection = db.collection("fundings");
 
+      // Donor includes users without an explicitly assigned role.
       const donorQuery = {
         $or: [
           { role: "donor" },
@@ -1050,43 +1053,143 @@ app.get(
         ],
       };
 
+      // Fetch all dashboard data together.
       const [
+        totalUsers,
         totalDonors,
+        totalVolunteers,
         totalDonationRequests,
+        pendingRequests,
+        inProgressRequests,
+        completedDonations,
+        cancelledRequests,
         fundingResult,
+        recentRequests,
+        recentUsers,
+        recentFundings,
       ] = await Promise.all([
+        // User statistics
+        usersCollection.countDocuments({}),
         usersCollection.countDocuments(donorQuery),
+        usersCollection.countDocuments({ role: "volunteer" }),
+
+        // Donation request statistics
         donationCollection.countDocuments({}),
+        donationCollection.countDocuments({ status: "pending" }),
+        donationCollection.countDocuments({ status: "inprogress" }),
+        donationCollection.countDocuments({ status: "done" }),
+        donationCollection.countDocuments({ status: "canceled" }),
+
+        // Successful funding statistics
         fundingCollection.aggregate([
-          { $match: { paymentStatus: "successful" } },
+          {
+            $match: {
+              paymentStatus: "successful",
+            },
+          },
           {
             $group: {
               _id: null,
-              total: { $sum: "$amount" },
+              totalFunding: { $sum: "$amount" },
+              successfulContributions: { $sum: 1 },
             },
           },
         ]).toArray(),
+
+        // Latest 5 donation requests
+        donationCollection
+          .find({})
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(5)
+          .toArray(),
+
+        // Latest 5 registered users
+        usersCollection
+          .find(
+            {},
+            {
+              projection: {
+                name: 1,
+                email: 1,
+                image: 1,
+                role: 1,
+                status: 1,
+                createdAt: 1,
+              },
+            }
+          )
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(5)
+          .toArray(),
+
+        // Latest 5 funding records
+        fundingCollection
+          .find(
+            {},
+            {
+              projection: {
+                userName: 1,
+                userEmail: 1,
+                amount: 1,
+                currency: 1,
+                paymentStatus: 1,
+                createdAt: 1,
+              },
+            }
+          )
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(5)
+          .toArray(),
       ]);
+
+      const fundingStats = fundingResult[0] || {
+        totalFunding: 0,
+        successfulContributions: 0,
+      };
 
       return res.status(200).json({
         success: true,
-        message: "Admin dashboard statistics retrieved successfully",
+        message: "Admin dashboard overview retrieved successfully",
+
         data: {
-          totalDonors,
-          totalDonationRequests,
-          totalFunding: fundingResult[0]?.total || 0,
+          statistics: {
+            totalUsers,
+            totalDonors,
+            totalVolunteers,
+
+            totalDonationRequests,
+            pendingRequests,
+            inProgressRequests,
+            completedDonations,
+            cancelledRequests,
+
+            totalFunding: fundingStats.totalFunding,
+            successfulContributions:
+              fundingStats.successfulContributions,
+
+            currency: "BDT",
+          },
+
+          recentActivity: {
+            donationRequests: recentRequests,
+            users: recentUsers,
+            fundings: recentFundings,
+          },
         },
       });
     } catch (error) {
-      console.error("Admin Dashboard Statistics Error:", error);
+      console.error("Admin Dashboard Overview Error:", error);
 
       return res.status(500).json({
         success: false,
-        message: "Failed to retrieve admin dashboard statistics",
+        message: "Failed to retrieve admin dashboard overview",
       });
     }
   }
 );
+
+
+
 
 // ==========================================
 // VOLUNTEER API 1: DASHBOARD STATISTICS
@@ -2352,6 +2455,8 @@ app.get("/api/funding/summary", async (req, res) => {
   }
 });
 
+
+
 // ==========================================
 // FUNDING API 2: CREATE STRIPE CHECKOUT
 // POST /api/funding/checkout
@@ -2363,10 +2468,11 @@ app.post(
   verifyAuth,
   authorizeRole("donor"),
   async (req, res) => {
-    let fundingId;
+    let fundingId = null;
 
     try {
-      const amount = Number(req.body.amount);
+      // 1. Validate contribution amount
+      const amount = Number(req.body?.amount);
 
       if (
         !Number.isSafeInteger(amount) ||
@@ -2379,7 +2485,9 @@ app.post(
         });
       }
 
+      // 2. Get database and user
       const db = getDB();
+      const fundings = db.collection("fundings");
 
       const user = await getFundingUser(db, req.user.id);
 
@@ -2404,9 +2512,10 @@ app.post(
         });
       }
 
+      // 3. Initialize Stripe
       const stripe = getStripe();
-      const fundings = db.collection("fundings");
 
+      // 4. Create pending funding record
       const now = new Date();
 
       const newFunding = {
@@ -2423,46 +2532,114 @@ app.post(
       };
 
       const insertResult = await fundings.insertOne(newFunding);
+
       fundingId = insertResult.insertedId;
 
+      if (!fundingId) {
+        throw new Error("Failed to create funding database record");
+      }
+
+      // 5. Prepare frontend URL
       const clientUrl = (
         process.env.CLIENT_URL || "http://localhost:3000"
-      ).replace(/\/$/, "");
+      ).replace(/\/+$/, "");
+
+      // 6. Create Stripe Checkout Session
+      let session;
 
       try {
-        const session = await stripe.checkout.sessions.create({
-          mode: "payment",
-          payment_method_types: ["card"],
-          customer_email: user.email,
-          client_reference_id: String(fundingId),
+        session = await stripe.checkout.sessions.create(
+          {
+            mode: "payment",
 
-          metadata: {
-            fundingId: String(fundingId),
-            userId: String(user._id),
-          },
+            customer_email: user.email,
 
-          line_items: [
-            {
-              price_data: {
-                currency: "bdt",
-                product_data: {
-                  name: "BloodLink Donation",
-                  description: "Support BloodLink's mission",
-                },
-                unit_amount: amount * 100,
-              },
-              quantity: 1,
+            client_reference_id: String(fundingId),
+
+            metadata: {
+              fundingId: String(fundingId),
+              userId: String(user._id),
             },
-          ],
 
-          success_url:
-            `${clientUrl}/dashboard/funding/success?session_id={CHECKOUT_SESSION_ID}`,
+            line_items: [
+              {
+                price_data: {
+                  currency: "bdt",
 
-          cancel_url:
-            `${clientUrl}/dashboard/funding/cancel`,
+                  product_data: {
+                    name: "BloodLink Donation",
+                    description:
+                      "Support BloodLink's platform, development and operations",
+                  },
+
+                  // BDT uses two decimal places.
+                  // 100 BDT = 10000 minor units.
+                  unit_amount: amount * 100,
+                },
+
+                quantity: 1,
+              },
+            ],
+
+            success_url:
+              `${clientUrl}/dashboard/funding/success?session_id={CHECKOUT_SESSION_ID}`,
+
+            cancel_url:
+              `${clientUrl}/dashboard/funding/cancel`,
+          },
+          {
+            idempotencyKey: `bloodlink-funding-${fundingId}`,
+          }
+        );
+      } catch (stripeError) {
+        // Stripe session creation failed.
+        console.error("Stripe Session Creation Failed:", {
+          message: stripeError.message,
+          type: stripeError.type,
+          code: stripeError.code,
+          decline_code: stripeError.decline_code,
+          statusCode: stripeError.statusCode,
+          requestId: stripeError.requestId,
         });
 
-        await fundings.updateOne(
+        // Mark the pending funding record as failed.
+        try {
+          await fundings.updateOne(
+            { _id: fundingId },
+            {
+              $set: {
+                paymentStatus: "failed",
+                updatedAt: new Date(),
+              },
+            }
+          );
+        } catch (databaseError) {
+          console.error(
+            "Failed to update funding record after Stripe error:",
+            databaseError.message
+          );
+        }
+
+        throw stripeError;
+      }
+
+      // 7. Ensure Stripe returned a valid Checkout URL.
+      if (!session || !session.id || !session.url) {
+        console.error("Stripe returned an invalid Checkout Session:", {
+          sessionId: session?.id,
+          hasUrl: Boolean(session?.url),
+        });
+
+        throw new Error(
+          "Stripe did not return a valid Checkout URL"
+        );
+      }
+
+      // 8. Save Stripe session ID in MongoDB.
+      // Do not mark this payment as failed if this database
+      // update fails: a valid Stripe session already exists.
+      try {
+        const updateResult = await fundings.updateOne(
           { _id: fundingId },
           {
             $set: {
@@ -2472,37 +2649,63 @@ app.post(
           }
         );
 
-        return res.status(200).json({
-          success: true,
-          message: "Stripe Checkout created successfully",
-          data: {
-            checkoutUrl: session.url,
-            sessionId: session.id,
-          },
-        });
-      } catch (stripeError) {
-        await fundings.updateOne(
-          { _id: fundingId },
+        if (updateResult.matchedCount === 0) {
+          throw new Error(
+            "Funding record was not found while saving Stripe session ID"
+          );
+        }
+      } catch (databaseError) {
+        console.error(
+          "Stripe session created but MongoDB session ID save failed:",
           {
-            $set: {
-              paymentStatus: "failed",
-              updatedAt: new Date(),
-            },
+            fundingId: String(fundingId),
+            sessionId: session.id,
+            message: databaseError.message,
           }
         );
 
-        throw stripeError;
+        return res.status(500).json({
+          success: false,
+          message:
+            "Payment session was created, but we could not save its details. Please contact support before trying again.",
+        });
       }
+
+      // 9. Return Checkout URL to frontend.
+      return res.status(200).json({
+        success: true,
+        message: "Stripe Checkout created successfully",
+        data: {
+          checkoutUrl: session.url,
+          sessionId: session.id,
+        },
+      });
     } catch (error) {
-      console.error("Create Funding Checkout Error:", error);
+      console.error("Create Funding Checkout Error:", {
+        message: error.message,
+        type: error.type,
+        code: error.code,
+        decline_code: error.decline_code,
+        statusCode: error.statusCode,
+        requestId: error.requestId,
+        rawMessage: error.raw?.message,
+      });
+
+      const isDevelopment =
+        process.env.NODE_ENV !== "production";
 
       return res.status(500).json({
         success: false,
-        message: "Unable to create payment session. Please try again.",
+        message: isDevelopment
+          ? error.raw?.message || error.message
+          : "Unable to create payment session. Please try again.",
       });
     }
   }
 );
+
+
+
 
 // ==========================================
 // FUNDING API 3: MY FUNDING HISTORY
@@ -2784,6 +2987,126 @@ app.get(
 // ==========================================
 
 app.use("/api/chatbot", chatbotRoutes);
+
+
+
+
+// ==========================================
+// PUBLIC HOMEPAGE API 1: HOMEPAGE STATISTICS
+// GET /api/public/home-stats
+// PUBLIC
+// ==========================================
+
+app.get("/api/public/home-stats", async (req, res) => {
+  try {
+    const db = getDB();
+
+    const users = db.collection("user");
+    const requests = db.collection("donationRequests");
+
+    const donorQuery = {
+      $or: [
+        { role: "donor" },
+        { role: { $exists: false } },
+        { role: null },
+        { role: "" },
+      ],
+    };
+
+    const [
+      totalUsers,
+      totalDonors,
+      totalVolunteers,
+      totalDonationRequests,
+      pendingRequests,
+      completedDonations,
+    ] = await Promise.all([
+      users.countDocuments({}),
+      users.countDocuments(donorQuery),
+      users.countDocuments({ role: "volunteer" }),
+      requests.countDocuments({}),
+      requests.countDocuments({ status: "pending" }),
+      requests.countDocuments({ status: "done" }),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        totalUsers,
+        totalDonors,
+        totalVolunteers,
+        totalDonationRequests,
+        pendingRequests,
+        completedDonations,
+      },
+    });
+  } catch (error) {
+    console.error("Public Homepage Stats Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve homepage statistics",
+    });
+  }
+});
+
+
+// ==========================================
+// PUBLIC HOMEPAGE API 2: LATEST PENDING REQUESTS
+// GET /api/public/donation-requests
+// PUBLIC
+// ==========================================
+
+app.get("/api/public/donation-requests", async (req, res) => {
+  try {
+    const db = getDB();
+
+    const limit = Math.min(
+      12,
+      Math.max(
+        1,
+        Number.parseInt(String(req.query.limit || "6"), 10) || 6
+      )
+    );
+
+    const requests = await db
+      .collection("donationRequests")
+      .find(
+        { status: "pending" },
+        {
+          projection: {
+            recipientName: 1,
+            recipientDistrict: 1,
+            recipientUpazila: 1,
+            hospitalName: 1,
+            bloodGroup: 1,
+            donationDate: 1,
+            donationTime: 1,
+            status: 1,
+            createdAt: 1,
+          },
+        }
+      )
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(limit)
+      .toArray();
+
+    return res.status(200).json({
+      success: true,
+      message: "Latest pending donation requests retrieved successfully",
+      data: requests,
+    });
+  } catch (error) {
+    console.error("Public Donation Requests Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve donation requests",
+    });
+  }
+});
+
+
 
 // ==========================================
 // 404 HANDLER
