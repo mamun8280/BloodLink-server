@@ -2990,6 +2990,190 @@ app.use("/api/chatbot", chatbotRoutes);
 
 
 
+// ==========================================
+// PUBLIC DONOR SEARCH API
+// GET /api/public/donors
+// PUBLIC - No authentication required
+// ==========================================
+
+app.get("/api/public/donors", async (req, res) => {
+  try {
+    const db = getDB();
+    const collection = db.collection("user");
+
+    const {
+      bloodGroup = "",
+      district = "",
+      upazila = "",
+      search = "",
+      page = "1",
+      limit = "12",
+    } = req.query;
+
+    // Validate query parameters
+    const params = [bloodGroup, district, upazila, search, page, limit];
+
+    if (params.some((value) => typeof value !== "string")) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid search parameters",
+      });
+    }
+
+    if (
+      bloodGroup.length > 10 ||
+      district.length > 100 ||
+      upazila.length > 100 ||
+      search.length > 100
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Search parameter is too long",
+      });
+    }
+
+    const allowedGroups = [
+      "A+", "A-", "B+", "B-",
+      "AB+", "AB-", "O+", "O-",
+    ];
+
+    const normalizedBloodGroup = bloodGroup.trim().toUpperCase();
+
+    if (
+      normalizedBloodGroup &&
+      !allowedGroups.includes(normalizedBloodGroup)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid blood group",
+      });
+    }
+
+    const currentPage = Math.max(1, parseInt(page, 10) || 1);
+    const pageLimit = Math.min(
+      50,
+      Math.max(1, parseInt(limit, 10) || 12)
+    );
+
+    // Escape special regex characters
+    const escapeSearch = (value) =>
+      value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    /** @type {any[]} */
+    const conditions = [
+      {
+        $or: [
+          { role: "donor" },
+          { role: { $exists: false } },
+          { role: null },
+          { role: "" },
+        ],
+      },
+      {
+        status: { $ne: "blocked" },
+      },
+    ];
+
+    // Blood group filter
+    if (normalizedBloodGroup) {
+      conditions.push({
+        bloodGroup: normalizedBloodGroup,
+      });
+    }
+
+    // District filter
+    if (district.trim()) {
+      conditions.push({
+        district: new RegExp(
+          `^${escapeSearch(district.trim())}$`,
+          "i"
+        ),
+      });
+    }
+
+    // Upazila filter
+    if (upazila.trim()) {
+      conditions.push({
+        upazila: new RegExp(
+          `^${escapeSearch(upazila.trim())}$`,
+          "i"
+        ),
+      });
+    }
+
+    // General search
+    if (search.trim()) {
+      const searchRegex = new RegExp(
+        escapeSearch(search.trim()),
+        "i"
+      );
+
+      conditions.push({
+        $or: [
+          { name: searchRegex },
+          { district: searchRegex },
+          { upazila: searchRegex },
+        ],
+      });
+    }
+
+    const query = {
+      $and: conditions,
+    };
+
+    // Email intentionally excluded from public response
+    const projection = {
+      _id: 1,
+      name: 1,
+      image: 1,
+      phone: 1,
+      bloodGroup: 1,
+      district: 1,
+      upazila: 1,
+    };
+
+    const total = await collection.countDocuments(query);
+
+    const donors = await collection
+      .find(query, { projection })
+      .sort({ createdAt: -1, _id: -1 })
+      .skip((currentPage - 1) * pageLimit)
+      .limit(pageLimit)
+      .toArray();
+
+    const formattedDonors = donors.map((/** @type {any} */ donor) => ({
+      _id: donor._id,
+      name: donor.name || "Blood Donor",
+      image: donor.image || "",
+      phone: donor.phone || "",
+      bloodGroup: donor.bloodGroup || "",
+      district: donor.district || "",
+      upazila: donor.upazila || "",
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: "Donors retrieved successfully",
+      data: formattedDonors,
+      pagination: {
+        total,
+        page: currentPage,
+        limit: pageLimit,
+        totalPages: Math.ceil(total / pageLimit),
+      },
+    });
+  } catch (error) {
+    console.error("Public Donor Search Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to retrieve donors",
+    });
+  }
+});
+
+
+
 
 // ==========================================
 // PUBLIC HOMEPAGE API 1: HOMEPAGE STATISTICS
