@@ -3,49 +3,29 @@ import { MongoClient } from "mongodb";
 
 let db;
 let client;
-let connectionPromise;
 
 export const connectDB = async () => {
-  if (db) {
-    return db;
-  }
-
-  if (connectionPromise) {
-    return connectionPromise;
-  }
-
-  connectionPromise = (async () => {
+  try {
     const uri = process.env.MONGODB_URI;
     const dbName = process.env.DB_NAME;
 
     if (!uri) {
-      throw new Error("MONGODB_URI is missing");
+      throw new Error("MONGODB_URI is missing in .env file");
     }
 
-    if (!dbName) {
-      throw new Error("DB_NAME is missing");
-    }
+    client = new MongoClient(uri);
 
-    try {
-      client = new MongoClient(uri);
+    await client.connect();
 
-      await client.connect();
+    db = client.db(dbName);
 
-      db = client.db(dbName);
+    console.log(`MongoDB Connected: ${dbName}`);
 
-      console.log(`MongoDB Connected: ${dbName}`);
-
-      return db;
-    } catch (error) {
-      client = null;
-      db = null;
-      throw error;
-    } finally {
-      connectionPromise = null;
-    }
-  })();
-
-  return connectionPromise;
+    return db;
+  } catch (error) {
+    console.error("MongoDB Connection Failed:", error.message);
+    process.exit(1);
+  }
 };
 
 export const getDB = () => {
